@@ -5,6 +5,8 @@
   "type": "module",
   "scripts": {
     "test": "node --test \"test/*.test.mjs\"",
+    "vendor": "node scripts/embed-vendor.mjs",
+    "vendor:check": "node scripts/embed-vendor.mjs --check",
     "check": "node --check worker.js && npm test"
   },
   "license": "AGPL-3.0-only",
