@@ -1830,7 +1830,13 @@ function renderAnonymous() {
     btn.className = "sekai-btn sekai-btn--identity sekai-btn--sm";
     btn.style.marginLeft = "var(--sekai-space-sm)";
     btn.textContent = "使用 SEKAI Pass 登录";
-    btn.addEventListener("click", () => { auth.login(); });
+    btn.addEventListener("click", () => {
+      // Don't read the shared variable here: refreshAuthUI/onAuthExpired
+      // used to null it while this button stays on screen
+      // (regression: null.login() crash).
+      const sdk = auth || ensureAuthInstance();
+      if (sdk) sdk.login();
+    });
     els.authStatus.appendChild(btn);
   } else {
     const note = document.createElement("span");
@@ -1845,7 +1851,7 @@ function renderLoggedIn(user) {
   els.authStatus.innerHTML = "";
   const pill = document.createElement("span");
   pill.className = "sekai-badge sekai-badge--pill";
-  const profile = user && auth.normalizeProfile ? auth.normalizeProfile(user) : null;
+  const profile = user && auth && auth.normalizeProfile ? auth.normalizeProfile(user) : null;
   pill.textContent = "已登录 · " + ((profile && profile.displayName) || "SEKAI 用户") +
     " · 最大 " + formatBytes(CONFIG.directMax);
   els.authStatus.appendChild(pill);
@@ -1855,17 +1861,24 @@ function renderLoggedIn(user) {
   btn.style.marginLeft = "var(--sekai-space-sm)";
   btn.textContent = "登出";
   btn.addEventListener("click", async () => {
-    await auth.logout(); // best-effort revoke + clear local; no redirect
-    renderAnonymous(); // keep the SDK instance — it's reusable after logout
+    // Same guard as the login button: onAuthExpired may have nulled
+    // the shared instance while this button was on screen.
+    // while this button was on screen.
+    const sdk = auth || ensureAuthInstance();
+    if (sdk) await sdk.logout();
+    renderAnonymous(); // the SDK instance is reusable after logout
   });
   els.authStatus.appendChild(btn);
 }
 
-function initAuth() {
-  if (!CLIENT_ID || !window.SekaiAuthSDK) {
-    renderAnonymous();
-    return;
-  }
+/**
+ * Builds (or rebuilds) the SDK instance. Idempotent and side-effect free:
+ * unlike initAuth it never starts the callback bootstrap, so the login
+ * button can call it as a fallback when the shared instance was nulled.
+ */
+function ensureAuthInstance() {
+  if (auth) return auth;
+  if (!CLIENT_ID || !window.SekaiAuthSDK) return null;
   const { SekaiAuth, SEKAI_PASS_ENDPOINTS } = window.SekaiAuthSDK;
   auth = new SekaiAuth({
     clientId: CLIENT_ID,
@@ -1879,11 +1892,21 @@ function initAuth() {
     },
     storagePrefix: "storage_pass_",
     onAuthExpired: () => {
-      auth = null;
+      // Keep the instance itself: it's stateless w.r.t. login and reusable
+      // by the login button; only the tokens are gone.
       renderAnonymous();
       showAlert("warning", "登录状态已过期,请重新登录。");
     },
   });
+  return auth;
+}
+
+function initAuth() {
+  if (!CLIENT_ID || !window.SekaiAuthSDK) {
+    renderAnonymous();
+    return;
+  }
+  auth = ensureAuthInstance();
 
   if (location.pathname === "/auth/callback") {
     auth.handleCallback()
@@ -1903,7 +1926,9 @@ function initAuth() {
 
 async function refreshAuthUI() {
   if (!auth || !auth.isAuthenticated()) {
-    auth = null;
+    // Keep the SDK instance (the login button reuses it); only the UI
+    // falls back to anonymous. auth may be a fresh, token-less instance —
+    // that's fine: isAuthenticated()/getAccessToken() handle that.
     renderAnonymous();
     return;
   }
@@ -1915,7 +1940,7 @@ async function refreshAuthUI() {
     renderLoggedIn(fresh);
   } else if (!cached) {
     // Token present but userinfo unusable — treat as anonymous.
-    auth = null;
+    // Same as above: keep the instance for the login button.
     renderAnonymous();
   }
 }

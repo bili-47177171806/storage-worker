@@ -15,6 +15,8 @@ const env = {
   PUBLIC_STORAGE_HOST: 'https://storage.nightcord.de5.net',
   PUBLIC_R2_HOST: 'https://r2.nightcord.de5.net',
   PUBLIC_UPLOAD_HOST: 'https://upload.nightcord.de5.net',
+  // 登录按钮相关验证需要它;传 SEKAI_OAUTH_CLIENT_ID= 覆盖,传 none 关掉
+  SEKAI_OAUTH_CLIENT_ID: process.env.SEKAI_OAUTH_CLIENT_ID || 'storage_client',
 };
 
 const out = process.argv[2] || 'upload-page-preview.html';

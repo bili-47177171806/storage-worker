@@ -562,6 +562,26 @@ describe('登录接线契约 —— 与嵌入的 sekai-auth SDK 真实 API 对�
     assert.match(html, /SEKAI_OAUTH_CLIENT_ID not configured/);
     assert.match(html, /登录功能未配置/);
   });
+
+  test('登录/登出按钮不得读裸共享 auth(回归:线上 null.login() 崩溃)', async () => {
+    // 生产事故:refreshAuthUI/onAuthExpired 把共享 auth 置 null 后,屏幕上的
+    // 登录按钮闭包仍指向它 → 点击 TypeError: Cannot read properties of null。
+    // 修复 = 按钮走 `auth || ensureAuthInstance()`,且任何路径不再 `auth = null`。
+    const html = await pageHtml();
+    const appScript = html.match(/<script>([\s\S]*?initAuth\(\)[\s\S]*?)<\/script>/)?.[1] ?? '';
+    const loginBtn = appScript.match(/btn\.textContent = "使用 SEKAI Pass 登录";[\s\S]*?\}\);/)?.[0] ?? '';
+    assert.match(loginBtn, /auth \|\| ensureAuthInstance\(\)/, '登录按钮必须有 null 兜底');
+    assert.ok(!/=\s*auth\.login\(\)/.test(loginBtn) && loginBtn.includes('sdk.login()'),
+      '登录按钮应经局部变量调 login');
+    const logoutBtn = appScript.match(/btn\.textContent = "登出";[\s\S]*?\}\);/)?.[0] ?? '';
+    assert.match(logoutBtn, /auth \|\| ensureAuthInstance\(\)/, '登出按钮必须有 null 兜底');
+    // 整个 app 脚本不允许再把 auth 置 null(实例常驻复用;`let auth = null` 声明除外)
+    assert.ok(!/^\s*auth\s*=\s*null/m.test(appScript), '任何路径都不得 auth = null');
+    assert.match(appScript, /function ensureAuthInstance\(\)/, '兜底工厂存在');
+    // ensureAuthInstance 必须幂等:有实例直接返回,不重建
+    const factory = appScript.match(/function ensureAuthInstance\(\)[\s\S]*?\n\}/)?.[0] ?? '';
+    assert.match(factory, /if \(auth\) return auth;/);
+  });
 });
 
 describe('分片引擎契约 —— 与服务端 multipart 路由真实协议对齐', () => {
