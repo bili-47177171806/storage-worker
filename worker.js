@@ -168,6 +168,8 @@ function cfg(env) {
     PUBLIC_R2_HOST: String(e.PUBLIC_R2_HOST || "").trim().replace(/\/$/, ""),
     ABUSE_REPORT_EMAIL: String(e.ABUSE_REPORT_EMAIL || "").trim(),
     TERMS_URL: String(e.TERMS_URL || "").trim(),
+    /** SEKAI Pass public client_id for the web upload page; empty = login disabled. */
+    SEKAI_OAUTH_CLIENT_ID: String(e.SEKAI_OAUTH_CLIENT_ID || "").trim(),
     MULTIPART_REQUIRE_AUTH:
       String(e.MULTIPART_REQUIRE_AUTH ?? "1").trim() !== "0",
     MULTIPART_STS_ENABLED: String(e.MULTIPART_STS_ENABLED || "").trim() === "1",
@@ -1079,8 +1081,11 @@ function renderUploadIndex(req, url, c) {
   const anonMax = ANON_MAX_UPLOAD_BYTES;
   const directMax = DIRECT_UPLOAD_MAX_BYTES;
 
-  const head = req.method === "HEAD" ? null : renderUploadPage({ origin, r2Host, anonMax, directMax });
-  return new Response(head, {
+  // HEAD carries the headers only; GET renders and injects scripts.
+  const body = req.method === "HEAD"
+    ? null
+    : injectUploadScripts(renderUploadPage({ origin, r2Host, anonMax, directMax }), c);
+  return new Response(body, {
     status: 200,
     headers: {
       ...htmlSecurityHeaders(c),
@@ -1094,21 +1099,437 @@ function renderUploadIndex(req, url, c) {
 /**
  * Static shell of the upload page. `seed` values come from Worker vars so
  * the UI never hardcodes limits that the server may tune independently.
- * Body is progressively filled in by later commits; security posture only.
+ *
+ * Vendor CSS (sekai-design layers) and the SEKAI Pass SDK come from the
+ * sentinel block's SEKAI_VENDORS_JSON — see scripts/embed-vendor.mjs.
  */
 function renderUploadPage(seed) {
+  const vendors = JSON.parse(SEKAI_VENDORS_JSON);
+  // Document order mirrors nightcord's vendor loading: raw palette →
+  // contract fallback (:root) → world overrides (same specificity, so
+  // order decides) → base → components → layout.
+  const cssOrder = [
+    "tokens__primitives",
+    "tokens__contract",
+    "tokens__world-system",
+    "tokens__world-night",
+    "css__base",
+    "css__components__card",
+    "css__components__button",
+    "css__components__badge",
+    "css__components__alert",
+    "css__components__feedback",
+    "css__layout__page",
+  ];
+  const cssSheets = cssOrder.map((k) => `<style data-vendor="${k}">${vendors.css[k]}</style>`).join("\n");
+  // JSON.stringify strips the quotes for safe raw interpolation of host values.
+  const attr = (v) => JSON.stringify(v).slice(1, -1);
+
   return `<!DOCTYPE html>
 <html lang="zh-CN" class="world-night">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Nightcord Storage 上传</title>
+<meta name="color-scheme" content="dark">
+${cssSheets}
+<style data-app="upload-page">
+/* ---- app-local layout (not design system; page furniture only) ---- */
+body { display: flex; flex-direction: column; min-height: 100vh; }
+.sekai-page { width: 100%; max-width: 880px; margin: 0 auto;
+  padding: var(--sekai-space-2xl) var(--sekai-space-lg) var(--sekai-space-xl); flex: 1; }
+#auth-status { font-size: var(--sekai-text-sm); }
+.upload-dropzone { cursor: pointer; text-align: center; }
+.upload-dropzone .sekai-card__desc { margin-top: var(--sekai-space-sm); }
+.upload-dropzone strong { font-size: var(--sekai-text-lg); }
+.upload-limits-table { width: 100%; border-collapse: collapse; font-size: var(--sekai-text-sm); }
+.upload-limits-table th, .upload-limits-table td {
+  text-align: left; padding: var(--sekai-space-sm) 0;
+  border-bottom: 1px solid rgb(var(--sekai-line) / var(--sekai-line-a)); }
+.upload-limits-table tr:last-child td { border-bottom: none; }
+.upload-history-item { align-items: center; gap: var(--sekai-space-md); }
+.upload-history-name { overflow-wrap: anywhere; }
+.upload-progress-row { margin-top: var(--sekai-space-md); }
+.upload-actions { display: flex; gap: var(--sekai-space-md); flex-wrap: wrap;
+  margin-top: var(--sekai-space-md); }
+@media (max-width: 480px) {
+  #auth-status { text-align: right; }
+}
+</style>
 </head>
 <body>
-<div id="app" data-page="upload" data-origin="${JSON.stringify(seed.origin).slice(1, -1)}" data-r2-host="${JSON.stringify(seed.r2Host).slice(1, -1)}"></div>
+<main class="sekai-page">
+  <header class="sekai-page-header">
+    <div>
+      <h1>Nightcord Storage</h1>
+      <p class="sekai-page-subtitle">匿名上传 · 登录后可传更大文件 · 文件公开可下载</p>
+    </div>
+    <div id="auth-status" aria-live="polite"></div>
+  </header>
+
+  <section class="sekai-card sekai-card--draft upload-dropzone" id="dropzone"
+    role="button" tabindex="0" aria-label="选择或拖入要上传的文件">
+    <strong>选择文件或将文件拖到这里</strong>
+    <p class="sekai-card__desc">任意类型均可上传。文件一旦上传即对外公开,请勿上传违法内容。</p>
+    <input type="file" id="file-input" multiple hidden>
+  </section>
+
+  <section class="sekai-card" id="queue-section" hidden>
+    <div class="sekai-card__header">
+      <h2 class="sekai-card__title">上传队列</h2>
+      <span class="sekai-badge--pill" id="queue-state"></span>
+    </div>
+    <div id="upload-progress" class="upload-progress-row" hidden>
+      <div class="sekai-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+        <div class="sekai-progress__track"><div class="sekai-progress__fill" id="progress-fill"></div></div>
+        <span class="sekai-progress__value" id="progress-value">0%</span>
+      </div>
+      <p class="sekai-card__desc" id="progress-label"></p>
+    </div>
+    <div class="upload-actions" id="feedback-slot"></div>
+  </section>
+
+  <section class="sekai-card">
+    <div class="sekai-card__header"><h2 class="sekai-card__title">大小限制</h2></div>
+    <table class="upload-limits-table">
+      <tbody>
+        <tr><th scope="row">未登录</th><td id="limit-anon-cell"></td></tr>
+        <tr><th scope="row">SEKAI Pass 已登录</th><td id="limit-auth-cell"></td></tr>
+      </tbody>
+    </table>
+    <p class="sekai-card__desc">直接上传最大 <span data-limit="direct-max"></span>。更大的文件需登录并通过分片上传。</p>
+  </section>
+
+  <section class="sekai-well" id="history-section">
+    <div class="sekai-well__row upload-history-item">
+      <h2 class="sekai-card__title" style="flex:1">我的上传记录</h2>
+      <button type="button" class="sekai-btn sekai-btn--ghost sekai-btn--sm" id="clear-history-btn" hidden>清空记录</button>
+    </div>
+    <div id="history-list"></div>
+    <div class="sekai-well__row">
+      <p class="sekai-card__desc">移除记录仅从本机列表删除,不会删除服务器上的文件。</p>
+    </div>
+  </section>
+
+  <footer class="sekai-footer">
+    <a href="/?json">JSON 文档</a>·<a href="/?markdown">Markdown 文档</a>·<a href="/v2">API /v2</a>
+    ·<a href="/">此页为网页版,API 文档见各格式链接</a>
+  </footer>
+</main>
+
+<div id="app" data-page="upload"
+  data-origin="${attr(seed.origin)}" data-r2-host="${attr(seed.r2Host)}"
+  data-anon-max="${seed.anonMax}" data-direct-max="${seed.directMax}"></div>
 <noscript>此服务需要启用 JavaScript 才能上传文件。</noscript>
+
+<script>/*__UPLOAD_SDK__*/</script>
+<script>/*__UPLOAD_APP__*/</script>
 </body>
 </html>`;
+}
+
+/**
+ * Upload page application script. Pure string — no interpolation of runtime
+ * values (configuration flows in via #app data-* attributes), so the source
+ * stays free of escaping hazards. Values marked with __NAME__ placeholders
+ * are substituted with function-form .replace() at response time; the vendor
+ * SDK source is injected in place of __UPLOAD_SDK__ above.
+ */
+const UPLOAD_APP_SCRIPT = String.raw`
+(() => {
+"use strict";
+
+/* ---------- config from server-injected data attributes ---------- */
+const appEl = document.getElementById("app");
+const CONFIG = {
+  origin: appEl.dataset.origin,
+  r2Host: appEl.dataset.r2Host,
+  anonMax: Number(appEl.dataset.anonMax),
+  directMax: Number(appEl.dataset.directMax),
+};
+/* SEKAI_OAUTH_CLIENT_ID is injected into the SDK bootstrap below when
+   configured; absent = login button hidden ("登录功能未配置"). */
+const CLIENT_ID = window.__SEKAI_STORAGE_CLIENT_ID__ || null;
+
+/* ---------- pure helpers ---------- */
+function formatBytes(n) {
+  if (!Number.isFinite(n) || n < 0) return "?";
+  const units = ["B", "KiB", "MiB", "GiB"];
+  let i = 0;
+  while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
+  return (i === 0 ? String(n) : n.toFixed(n >= 100 ? 0 : 1)) + " " + units[i];
+}
+
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, (ch) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  }[ch]));
+}
+
+function formatTime(iso) {
+  const d = new Date(iso);
+  return isNaN(d) ? "" : d.toLocaleString("zh-CN", { hour12: false });
+}
+
+const HISTORY_KEY = "storage_upload_history_v1";
+const HISTORY_CAP = 50;
+
+/** Newest-first trim to cap; tolerates junk entries. Exported for tests via worker.js? No — runs in browser only. */
+function readHistory() {
+  try {
+    const raw = localStorage.getItem(HISTORY_KEY);
+    if (!raw) return [];
+    const list = JSON.parse(raw);
+    if (!Array.isArray(list)) return [];
+    return list.filter((e) => e && typeof e === "object" && typeof e.uuid === "string");
+  } catch { return []; }
+}
+
+function writeHistory(list) {
+  try {
+    // Keep the newest HISTORY_CAP, preserving given order.
+    localStorage.setItem(HISTORY_KEY, JSON.stringify(list.slice(0, HISTORY_CAP)));
+  } catch { /* storage may be unavailable (private mode); history is best-effort */ }
+}
+
+/* ---------- DOM handles ---------- */
+const $ = (id) => document.getElementById(id);
+const els = {
+  authStatus: $("auth-status"),
+  dropzone: $("dropzone"),
+  fileInput: $("file-input"),
+  queueSection: $("queue-section"),
+  queueState: $("queue-state"),
+  progressWrap: $("upload-progress"),
+  progressFill: $("progress-fill"),
+  progressValue: $("progress-value"),
+  progressLabel: $("progress-label"),
+  progressBar: document.querySelector("#upload-progress [role=progressbar]"),
+  feedbackSlot: $("feedback-slot"),
+  limitAnonCell: $("limit-anon-cell"),
+  limitAuthCell: $("limit-auth-cell"),
+  historyList: $("history-list"),
+  clearHistoryBtn: $("clear-history-btn"),
+};
+
+/* ---------- static limits table (server-tuned numbers only) ---------- */
+els.limitAnonCell.textContent = "最大 " + formatBytes(CONFIG.anonMax) + ",无需登录";
+els.limitAuthCell.textContent = "直接上传最大 " + formatBytes(CONFIG.directMax) +
+  ";更大的文件走分片上传(自动)";
+document.querySelector('[data-limit="direct-max"]').textContent = formatBytes(CONFIG.directMax);
+
+/* ---------- feedback ---------- */
+function showAlert(kind, message) {
+  els.feedbackSlot.innerHTML =
+    '<div class="sekai-alert sekai-alert--' + kind + '" role="alert"></div>';
+  els.feedbackSlot.firstChild.textContent = message;
+}
+function clearAlert() { els.feedbackSlot.innerHTML = ""; }
+
+/* ---------- queue UI ---------- */
+let busy = false;
+
+function setProgress(percent, label, phase) {
+  els.queueSection.hidden = false;
+  if (phase === "idle") {
+    els.progressWrap.hidden = true;
+    return;
+  }
+  els.progressWrap.hidden = false;
+  els.progressFill.style.width = percent + "%";
+  els.progressValue.textContent = percent + "%";
+  els.progressBar.setAttribute("aria-valuenow", String(Math.round(percent)));
+  els.progressLabel.textContent = label;
+}
+function setQueueState(text, tone) {
+  els.queueState.textContent = text;
+  els.queueState.className = "sekai-badge--pill";
+  if (tone === "busy" || tone === "ok" || tone === "error") {
+    els.queueState.classList.add("sekai-badge--" + (tone === "busy" ? "accent" : tone));
+  }
+}
+
+/* ---------- error mapping (only real server messages; original text kept) ---------- */
+async function explainFailure(status, bodyText, file) {
+  let detail = "";
+  try { detail = JSON.parse(bodyText).error || ""; } catch { detail = bodyText || ""; }
+  const prefix = file.name + ": ";
+  if (status === 401) {
+    if (auth && auth.isAuthenticated()) {
+      showAlert("error", prefix + "登录状态已过期,请重新登录后再传。");
+    } else {
+      showAlert("error", prefix + "超过未登录大小上限(" + formatBytes(CONFIG.anonMax) +
+        "),请先使用右上角登录 SEKAI Pass。");
+    }
+    return;
+  }
+  if (status === 413) {
+    showAlert("error", prefix + "文件超出当前上限(未登录 " + formatBytes(CONFIG.anonMax) +
+      ",已登录 " + formatBytes(CONFIG.directMax) + ")。");
+    return;
+  }
+  if (status === 409) {
+    showAlert("error", prefix + "云端校验不一致,请重新上传。" + (detail ? "(" + detail + ")" : ""));
+    return;
+  }
+  if (status === 501) {
+    showAlert("error", prefix + "服务端暂未开启直传上传。");
+    return;
+  }
+  if (status === 502 || status === 503 || status === 504) {
+    showAlert("error", prefix + "存储暂时不可用,请稍后重试。");
+    return;
+  }
+  if (status === 400) {
+    showAlert("error", prefix + detail ? prefix + "请求被拒绝:" + detail : prefix + "请求被拒绝,请检查文件名与大小。");
+    return;
+  }
+  showAlert("error", prefix + "上传失败(HTTP " + status + ")" + (detail ? ":" + detail : ""));
+}
+
+/* ---------- stub until commits 4–6 wire real engines ---------- */
+window.__STORAGE_UPLOAD_FILE__ = async function uploadOne(file) {
+  throw new Error("上传引擎尚未就绪");
+};
+
+async function processFiles(files) {
+  if (busy) { showAlert("warning", "已有任务在上传中,请等待完成。"); return; }
+  const list = Array.from(files || []);
+  if (!list.length) return;
+  busy = true;
+  clearAlert();
+  setQueueState("排队中", "busy");
+  for (const file of list) {
+    try {
+      await window.__STORAGE_UPLOAD_FILE__(file);
+    } catch (err) {
+      console.error(err);
+      if (!els.feedbackSlot.firstChild) {
+        showAlert("error", file.name + ":" + (err && err.message ? err.message : "上传失败"));
+      }
+    }
+  }
+  busy = false;
+  renderHistory();
+  setQueueState("空闲", null);
+  setProgress(0, "", "idle");
+}
+
+/* ---------- dropzone ---------- */
+els.dropzone.addEventListener("click", () => els.fileInput.click());
+els.dropzone.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" || e.key === " ") { e.preventDefault(); els.fileInput.click(); }
+});
+els.fileInput.addEventListener("change", () => {
+  processFiles(els.fileInput.files);
+  els.fileInput.value = "";
+});
+["dragover", "dragenter"].forEach((t) =>
+  els.dropzone.addEventListener(t, (e) => { e.preventDefault(); els.dropzone.classList.add("sekai-card--accent"); }));
+["dragleave", "drop"].forEach((t) =>
+  els.dropzone.addEventListener(t, (e) => { e.preventDefault(); els.dropzone.classList.remove("sekai-card--accent"); }));
+els.dropzone.addEventListener("drop", (e) => {
+  if (e.dataTransfer && e.dataTransfer.files.length) processFiles(e.dataTransfer.files);
+});
+
+/* ---------- history rendering ---------- */
+function renderHistory() {
+  const list = readHistory();
+  els.clearHistoryBtn.hidden = list.length === 0;
+  if (!list.length) {
+    els.historyList.innerHTML = '<div class="sekai-well__row"><p class="sekai-card__desc">还没有上传记录。</p></div>';
+    return;
+  }
+  els.historyList.innerHTML = "";
+  for (const entry of list) {
+    const row = document.createElement("div");
+    row.className = "sekai-well__row upload-history-item";
+
+    const info = document.createElement("div");
+    info.className = "upload-history-name";
+    info.style.flex = "1";
+    const name = document.createElement("div");
+    name.textContent = entry.name || "(unnamed)";
+    const meta = document.createElement("div");
+    meta.className = "sekai-card__desc";
+    const uuidShort = String(entry.uuid).slice(0, 8);
+    meta.innerHTML = '<span class="sekai-badge sekai-badge--pill" style="font-family:var(--sekai-font-mono)"></span>';
+    const badge = meta.querySelector(".sekai-badge");
+    badge.title = String(entry.uuid);
+    badge.textContent = uuidShort;
+    meta.append(
+      document.createTextNode(
+        " · " + formatBytes(Number(entry.size_bytes)) +
+        " · " + formatTime(entry.created),
+      ),
+    );
+    info.append(name, meta);
+
+    const actions = document.createElement("div");
+    actions.style.display = "flex";
+    actions.style.gap = "var(--sekai-space-sm)";
+    const copyBtn = document.createElement("button");
+    copyBtn.type = "button";
+    copyBtn.className = "sekai-btn sekai-btn--secondary sekai-btn--sm";
+    copyBtn.textContent = "复制链接";
+    copyBtn.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(String(entry.url));
+        copyBtn.textContent = "已复制";
+      } catch {
+        copyBtn.textContent = "复制失败";
+      }
+      setTimeout(() => { copyBtn.textContent = "复制链接"; }, 1500);
+    });
+    const removeBtn = document.createElement("button");
+    removeBtn.type = "button";
+    removeBtn.className = "sekai-btn sekai-btn--ghost sekai-btn--sm";
+    removeBtn.textContent = "移除记录";
+    removeBtn.addEventListener("click", () => {
+      writeHistory(readHistory().filter((e) => e.uuid !== entry.uuid));
+      renderHistory();
+    });
+    actions.append(copyBtn, removeBtn);
+
+    row.append(info, actions);
+    els.historyList.appendChild(row);
+  }
+}
+
+els.clearHistoryBtn.addEventListener("click", () => {
+  writeHistory([]);
+  renderHistory();
+});
+
+/* ---------- auth status placeholder (wired in commit 5) ---------- */
+let auth = null; // SekaiAuth instance, assigned in commit 5
+function renderAnonymous() {
+  els.authStatus.innerHTML = "";
+  const pill = document.createElement("span");
+  pill.className = "sekai-badge sekai-badge--pill";
+  pill.textContent = "未登录 · 可传最大 " + formatBytes(CONFIG.anonMax);
+  els.authStatus.appendChild(pill);
+  /* 登录按钮在 commit 5 接线;此版本始终匿名态 */
+}
+renderAnonymous();
+
+renderHistory();
+})();
+`;
+
+/** Injects vendor SDK + app script; runs before first serve and on template edits. */
+function injectUploadScripts(html, c) {
+  const sdkSource = JSON.parse(SEKAI_VENDORS_JSON).sekai_auth;
+  if (sdkSource.includes("</script")) {
+    throw new Error("vendor SDK must never contain </script");
+  }
+  const clientId = c && c.SEKAI_OAUTH_CLIENT_ID;
+  const clientIdVar = clientId
+    ? `window.__SEKAI_STORAGE_CLIENT_ID__ = ${JSON.stringify(clientId)};`
+    : `/* SEKAI_OAUTH_CLIENT_ID not configured — login stays disabled */`;
+  return html
+    .replace("/*__UPLOAD_SDK__*/", () => clientIdVar)
+    .replace("/*__UPLOAD_APP__*/", () => UPLOAD_APP_SCRIPT);
 }
 
 /* ═══════════════════════════════════════════════════════
@@ -3145,6 +3566,28 @@ function fail(status, detail) {
  *  wrangler 只使用上面的 default export，这些具名导出不影响运行时行为，
  *  只是让 test/ 能直接测这些纯函数 —— 本仓 1600+ 行此前零测试。
  * ═══════════════════════════════════════════════════════ */
+
+/** 上传页本地历史封顶(条数)。与服务端无关,纯浏览器侧体验约束。 */
+const UPLOAD_HISTORY_CAP = 50;
+
+/**
+ * 上传历史的封顶裁剪：保留最新的 cap 条(假定调用方以「新在前」的顺序传入)。
+ * 纯函数、宽容输入 —— localStorage 里的历史是用户数据,遇到脏值只该被过滤,
+ * 不该把整页 UI 搞崩。
+ * @param {unknown} list
+ * @param {number} [cap]
+ * @returns {Array<{uuid: string}>}
+ */
+function trimUploadHistory(list, cap = UPLOAD_HISTORY_CAP) {
+  if (!Array.isArray(list)) return [];
+  const valid = list.filter(
+    (entry) => entry && typeof entry === "object" && typeof entry.uuid === "string",
+  );
+  return typeof cap === "number" && Number.isFinite(cap) && cap >= 0
+    ? valid.slice(0, Math.floor(cap))
+    : valid;
+}
+
 export {
   CORS_HEADERS,
   SAFE_USERIDS,
@@ -3161,4 +3604,5 @@ export {
   extOf,
   sanitize,
   encRFC5987,
+  trimUploadHistory,
 };

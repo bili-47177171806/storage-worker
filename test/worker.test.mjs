@@ -27,6 +27,7 @@ import worker, {
   extOf,
   sanitize,
   encRFC5987,
+  trimUploadHistory,
 } from '../worker.js';
 
 describe('getSafeId —— 路径白名单', () => {
@@ -364,10 +365,10 @@ describe('上传页路由分裂 —— agent 流量零变化', () => {
 
   test('HEAD 上传页与 HEAD ?format=html 头照发体为空', async () => {
     const head1 = await worker.fetch(new Request('https://s.example/', { method: 'HEAD', headers: { Accept: 'text/html' } }), env, {});
-    assert.equal(head1.body, null);
+    assert.equal(await head1.text(), '', 'HEAD 不得带 body 字节');
     assert.equal(head1.headers.get('cache-control'), 'no-store');
     const head2 = await worker.fetch(new Request('https://s.example/?format=html', { method: 'HEAD', headers: { Accept: 'text/html' } }), env, {});
-    assert.equal(head2.body, null);
+    assert.equal(await head2.text(), '');
     assert.equal(head2.headers.get('cache-control'), 'public, max-age=300');
   });
 
@@ -375,6 +376,58 @@ describe('上传页路由分裂 —— agent 流量零变化', () => {
     const response = await fetchIndex('/auth/callback?code=x&state=y', { Accept: 'text/html' });
     assert.equal(response.status, 200);
     assert.match(await response.text(), /data-page="upload"/);
+  });
+});
+
+describe('trimUploadHistory —— 历史封顶裁剪', () => {
+  const entry = (n) => ({ uuid: `uuid-${n}`, name: `f${n}` });
+
+  test('恰等 cap 时原样保留', () => {
+    const list = [entry(1), entry(2), entry(3)];
+    assert.deepEqual(trimUploadHistory(list, 3), list);
+  });
+
+  test('超过 cap 时裁掉最老的尾部', () => {
+    const list = [entry(3), entry(2), entry(1)]; // 新在前
+    assert.deepEqual(trimUploadHistory(list, 2), [entry(3), entry(2)]);
+  });
+
+  test('cap=0 清空但仍是数组', () => {
+    assert.deepEqual(trimUploadHistory([entry(1)], 0), []);
+  });
+
+  test('过滤脏值:null、非对象、缺 uuid、uuid 非字符串', () => {
+    const list = [
+      null,
+      'junk',
+      42,
+      { name: 'no-uuid' },
+      { uuid: 123 },
+      entry(5),
+    ];
+    assert.deepEqual(trimUploadHistory(list, 10), [entry(5)]);
+  });
+
+  test('非数组输入返回空数组而不抛异常', () => {
+    assert.deepEqual(trimUploadHistory(null), []);
+    assert.deepEqual(trimUploadHistory(undefined), []);
+    assert.deepEqual(trimUploadHistory('nope'), []);
+    assert.deepEqual(trimUploadHistory({ 0: entry(1) }), []);
+  });
+
+  test('默认 cap 为 50', () => {
+    const list = Array.from({ length: 80 }, (_, i) => entry(i));
+    const trimmed = trimUploadHistory(list);
+    assert.equal(trimmed.length, 50);
+    assert.equal(trimmed[0].uuid, 'uuid-0');
+    assert.equal(trimmed[49].uuid, 'uuid-49');
+  });
+
+  test('cap 非法时保留全部(宽容策略)', () => {
+    const list = [entry(1), entry(2)];
+    assert.equal(trimUploadHistory(list, NaN).length, 2);
+    assert.equal(trimUploadHistory(list, -1).length, 2);
+    assert.equal(trimUploadHistory(list, Infinity).length, 2);
   });
 });
 
