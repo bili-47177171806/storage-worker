@@ -334,9 +334,24 @@ export default {
       if (role === "upload") return await proxyUploadRequest(req, url, c);
       if (role === "r2") return await serveR2Request(req, ctx, url, c);
 
-      // ── Index / API docs (GET|HEAD /) ──
+      // ── Web upload UI / API index (GET|HEAD /) ──
+      // Browsers navigating to "/" get the upload page; every machine-facing
+      // representation (?json / ?markdown / no Accept / ?format= / /v2 /docs)
+      // keeps serving the API docs exactly as before. `?format=html` stays an
+      // explicit escape hatch for the docs HTML.
       if (!path && (req.method === "GET" || req.method === "HEAD")) {
+        if (
+          negotiateDocsFormat(req, url) === "html" &&
+          !url.searchParams.has("format")
+        ) {
+          return renderUploadIndex(req, url, c);
+        }
         return apiIndex(req, url, c);
+      }
+      // OAuth callback lands on the same page; its bootstrap completes the
+      // SEKAI Pass exchange from location.search (see renderUploadIndex).
+      if (path === "auth/callback" && (req.method === "GET" || req.method === "HEAD")) {
+        return renderUploadIndex(req, url, c);
       }
       if ((path === "v2" || path === "v2/" || path === "docs") &&
           (req.method === "GET" || req.method === "HEAD")) {
@@ -488,6 +503,7 @@ function apiIndex(req, url, c) {
     sekaiv2: {
       direct_upload: {
         preferred: true,
+        anonymous_max_file_bytes: ANON_MAX_UPLOAD_BYTES,
         max_file_bytes: c.DIRECT_UPLOAD_MAX_BYTES,
         steps: [
           {
@@ -603,6 +619,7 @@ function apiIndex(req, url, c) {
     },
     links: {
       self_html: origin + "/",
+      web_upload: origin + "/",
       self_json: origin + "/?json",
       self_markdown: origin + "/?markdown",
       sekaiv2_docs: origin + "/v2",
@@ -622,6 +639,7 @@ function apiIndex(req, url, c) {
       status: 200,
       headers: {
         ...commonHeaders,
+        "X-Content-Type-Options": "nosniff",
         "Content-Type": "application/json;charset=utf-8",
       },
     });
@@ -634,6 +652,7 @@ function apiIndex(req, url, c) {
       status: 200,
       headers: {
         ...commonHeaders,
+        "X-Content-Type-Options": "nosniff",
         "Content-Type": "text/markdown; charset=utf-8",
         "x-markdown-tokens": String(tokens),
       },
@@ -645,6 +664,7 @@ function apiIndex(req, url, c) {
       status: 200,
       headers: {
         ...commonHeaders,
+        "X-Content-Type-Options": "nosniff",
         "Content-Type": "text/plain; charset=utf-8",
       },
     });
@@ -655,6 +675,7 @@ function apiIndex(req, url, c) {
     status: 200,
     headers: {
       ...commonHeaders,
+      ...htmlSecurityHeaders(c),
       "Content-Type": "text/html;charset=utf-8",
     },
   });
@@ -686,6 +707,10 @@ function renderApiText(doc, origin) {
     `JSON: ${origin}/?json (also ?format=json; Accept: application/json)`,
     `Markdown: ${origin}/?markdown or ${origin}/?md (Accept: text/markdown)`,
     "Plain text: returned when the request has no Accept header",
+    "",
+    "Web upload UI:",
+    `${origin}/ serves a browser file-upload page; this document remains available`,
+    "in every representation above. Use ?format=html for the API docs HTML.",
     "",
   ].join("\n");
 }
@@ -780,6 +805,10 @@ function renderApiMarkdown(doc, origin) {
   lines.push(`| Markdown | \`${origin}/?markdown\`, \`${origin}/?md\`, or \`Accept: text/markdown\` |`);
   lines.push("");
   lines.push("Markdown responses use `Content-Type: text/markdown` and `x-markdown-tokens`.");
+  lines.push("");
+  lines.push("## Web upload UI");
+  lines.push("");
+  lines.push(`Browsers visiting \`${origin}/\` get a file-upload page (anonymous files up to ${doc.sekaiv2.direct_upload.anonymous_max_file_bytes} bytes; larger files need SEKAI Pass). This document is unaffected and stays available in every representation above. Use \`?format=html\` for the API docs HTML.`);
   lines.push("");
   lines.push("---");
   lines.push("");
@@ -996,6 +1025,7 @@ ${esc(doc.sekaiv2.message_payload.custom_stamp)}</pre>
       <li><code>Accept: text/html</code> → HTML</li>
       <li>No <code>Accept</code> header → <code>text/plain</code></li>
     </ul>
+    <p style="color:var(--muted);font-size:0.9rem">Browsers visiting <a href="${esc(origin)}/"><code>${esc(origin)}/</code></a> get the web upload UI instead; use <a href="${esc(origin)}/?format=html"><code>?format=html</code></a> to force this page.</p>
   </section>
 
   <section>
@@ -1008,6 +1038,75 @@ ${esc(doc.sekaiv2.message_payload.custom_stamp)}</pre>
     Nightcord storage worker · upload/API host · public media belongs on r2.*
   </footer>
 </main>
+</body>
+</html>`;
+}
+
+/* ═══════════════════════════════════════════════════════
+ *  Web upload UI (GET / as browser, GET /auth/callback)
+ * ═══════════════════════════════════════════════════════ */
+
+/** Security headers shared by every HTML surface this Worker serves. */
+function htmlSecurityHeaders(c) {
+  // The page talks to: itself ('self'), id.nightcord.de5.net (SEKAI Pass SDK:
+  // token + JWKS) and the upload gateway (browser direct upload XHR).
+  const csp = [
+    "default-src 'none'",
+    "script-src 'unsafe-inline'",
+    "style-src 'unsafe-inline'",
+    "connect-src 'self' https://id.nightcord.de5.net https://upload.nightcord.de5.net",
+    "img-src https: data:",
+    "base-uri 'none'",
+    "form-action 'self'",
+    "frame-ancestors 'none'",
+  ].join("; ");
+  return {
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "X-Frame-Options": "DENY",
+    "Content-Security-Policy": csp,
+  };
+}
+
+/**
+ * The human-facing upload service at "/" and "/auth/callback".
+ * Kept deliberately separate from apiIndex: agent-facing formats
+ * (?json / ?markdown / no Accept / ?format= / /v2 /docs) never reach here.
+ */
+function renderUploadIndex(req, url, c) {
+  const origin = url.origin;
+  const r2Host = (c && c.PUBLIC_R2_HOST) || origin;
+  const anonMax = ANON_MAX_UPLOAD_BYTES;
+  const directMax = DIRECT_UPLOAD_MAX_BYTES;
+
+  const head = req.method === "HEAD" ? null : renderUploadPage({ origin, r2Host, anonMax, directMax });
+  return new Response(head, {
+    status: 200,
+    headers: {
+      ...htmlSecurityHeaders(c),
+      // Login state lives in localStorage/sessionStorage — never cache.
+      "Cache-Control": "no-store",
+      "Content-Type": "text/html;charset=utf-8",
+    },
+  });
+}
+
+/**
+ * Static shell of the upload page. `seed` values come from Worker vars so
+ * the UI never hardcodes limits that the server may tune independently.
+ * Body is progressively filled in by later commits; security posture only.
+ */
+function renderUploadPage(seed) {
+  return `<!DOCTYPE html>
+<html lang="zh-CN" class="world-night">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nightcord Storage 上传</title>
+</head>
+<body>
+<div id="app" data-page="upload" data-origin="${JSON.stringify(seed.origin).slice(1, -1)}" data-r2-host="${JSON.stringify(seed.r2Host).slice(1, -1)}"></div>
+<noscript>此服务需要启用 JavaScript 才能上传文件。</noscript>
 </body>
 </html>`;
 }

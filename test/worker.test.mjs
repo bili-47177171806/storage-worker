@@ -278,6 +278,106 @@ describe('API index representations', () => {
   });
 });
 
+describe('上传页路由分裂 —— agent 流量零变化', () => {
+  const env = {
+    OSS_BUCKET: 'bucket',
+    OSS_ENDPOINT: 'oss.example',
+    OSS_AKID: 'access-id',
+    OSS_AKS: 'access-secret',
+    PUBLIC_STORAGE_HOST: 'https://s.example',
+    PUBLIC_R2_HOST: 'https://r2.example',
+    PUBLIC_UPLOAD_HOST: 'https://upload.example',
+  };
+
+  async function fetchIndex(path = '/', headers = {}) {
+    return worker.fetch(
+      new Request(`https://s.example${path}`, { headers }),
+      env,
+      { waitUntil: () => {} },
+    );
+  }
+
+  const UPLOAD_SENTINEL = '<div id="app" data-page="upload"';
+  const DOCS_SENTINEL = 'Machine-readable';
+
+  test('浏览器导航 GET / 拿到上传页(含安全头,no-store)', async () => {
+    const response = await fetchIndex('/', { Accept: 'text/html,application/xhtml+xml' });
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get('content-type'), /^text\/html;charset=utf-8$/);
+    assert.match(await response.text(), /data-page="upload"/);
+
+    assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
+    assert.equal(response.headers.get('x-frame-options'), 'DENY');
+    assert.equal(response.headers.get('referrer-policy'), 'no-referrer');
+    assert.match(response.headers.get('content-security-policy'), /connect-src[^;]*id\.nightcord\.de5\.net/);
+    assert.match(response.headers.get('content-security-policy'), /connect-src[^;]*upload\.nightcord\.de5\.net/);
+    assert.match(response.headers.get('content-security-policy'), /frame-ancestors 'none'/);
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+  });
+
+  test(' */ 默认 Accept(text/html,*) 是 curl -L 浏览器场景 → 也拿上传页', async () => {
+    const response = await fetchIndex('/', { Accept: 'text/html,*/*' });
+    assert.match(await response.text(), /data-page="upload"/);
+  });
+
+  test('?format=html 逃生门仍回 docs HTML', async () => {
+    const response = await fetchIndex('/?format=html', { Accept: 'text/html' });
+    const text = await response.text();
+    assert.match(text, /Machine-readable/, '?format=html 必须保持 docs HTML 契约');
+    assert.doesNotMatch(text, /data-page="upload"/);
+    assert.equal(response.headers.get('cache-control'), 'public, max-age=300');
+    assert.ok(response.headers.get('content-security-policy'), 'docs HTML 也有 CSP');
+  });
+
+  test('无 Accept(curl)/?json/?markdown/Accept json|md 全部不变', async () => {
+    const plain = await fetchIndex('/');
+    assert.match(plain.headers.get('content-type'), /^text\/plain/);
+    const plainText = await plain.text();
+    assert.match(plainText, /^Nightcord Storage API/);
+    assert.match(plainText, /Web upload UI:/, 'text 文档包含网页版互链段');
+
+    const json = await fetchIndex('/?json');
+    assert.equal((await json.json()).sekaiv2.direct_upload.anonymous_max_file_bytes, ANON_MAX_UPLOAD_BYTES);
+    assert.equal(json.headers.get('x-content-type-options'), 'nosniff');
+
+    const md = await fetchIndex('/?markdown', { Accept: 'text/markdown' });
+    const mdText = await md.text();
+    assert.match(mdText, /^# Nightcord Storage/);
+    assert.match(mdText, /## Web upload UI/, 'markdown 文档包含网页版互链段');
+
+    const byAccept = await fetchIndex('/', { Accept: 'application/json' });
+    assert.equal((await byAccept.json()).service, 'Nightcord Storage');
+  });
+
+  test('/v2 与 /docs 任意 Accept 都不变', async () => {
+    for (const path of ['/v2', '/v2/', '/docs']) {
+      for (const accept of [undefined, 'text/html']) {
+        const headers = accept ? { Accept: accept } : {};
+        const response = await fetchIndex(path, headers);
+        assert.equal(response.status, 200);
+        const body = await response.text();
+        assert.match(body, /^Nightcord Storage API|^<!DOCTYPE html>/);
+        assert.doesNotMatch(body, new RegExp(UPLOAD_SENTINEL.replaceAll('"', '\\"')));
+      }
+    }
+  });
+
+  test('HEAD 上传页与 HEAD ?format=html 头照发体为空', async () => {
+    const head1 = await worker.fetch(new Request('https://s.example/', { method: 'HEAD', headers: { Accept: 'text/html' } }), env, {});
+    assert.equal(head1.body, null);
+    assert.equal(head1.headers.get('cache-control'), 'no-store');
+    const head2 = await worker.fetch(new Request('https://s.example/?format=html', { method: 'HEAD', headers: { Accept: 'text/html' } }), env, {});
+    assert.equal(head2.body, null);
+    assert.equal(head2.headers.get('cache-control'), 'public, max-age=300');
+  });
+
+  test('/auth/callback 返回上传页', async () => {
+    const response = await fetchIndex('/auth/callback?code=x&state=y', { Accept: 'text/html' });
+    assert.equal(response.status, 200);
+    assert.match(await response.text(), /data-page="upload"/);
+  });
+});
+
 describe('estimateMarkdownTokens', () => {
   test('按空白切分计数', () => {
     assert.equal(estimateMarkdownTokens('a b c'), 3);
