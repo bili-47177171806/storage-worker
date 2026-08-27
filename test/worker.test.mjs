@@ -431,6 +431,69 @@ describe('trimUploadHistory —— 历史封顶裁剪', () => {
   });
 });
 
+describe('直传引擎契约 —— 前端读取的 complete 响应字段必须真实存在', () => {
+  const env = {
+    OSS_BUCKET: 'bucket',
+    OSS_ENDPOINT: 'oss.example',
+    OSS_AKID: 'access-id',
+    OSS_AKS: 'access-secret',
+    PUBLIC_STORAGE_HOST: 'https://s.example',
+    PUBLIC_R2_HOST: 'https://r2.example',
+    PUBLIC_UPLOAD_HOST: 'https://upload.example',
+  };
+
+  test('UPLOAD_APP_SCRIPT 从 complete 响应只读服务端真实返回的字段', async () => {
+    // 前端历史 entry 从 result.* 取这些键;任何一个若服务端不发,
+    // 历史里就会落下 undefined 字段 —— 按真实代码办事,这里钉住两边的交集。
+    const response = await worker.fetch(
+      new Request('https://s.example/', { headers: { Accept: 'text/html' } }),
+      env, { waitUntil: () => {} },
+    );
+    const html = await response.text();
+    const appScript = html.match(/<script>([\s\S]*uploadDirectV2[\s\S]*?)<\/script>/)?.[1] ?? '';
+    assert.ok(appScript.includes('uploadDirectV2'), '应用脚本应包含直传引擎');
+
+    // 服务端 complete 成功响应体(ok() 包裹)确实返回的键 —— worker.js:1990-2001
+    const serverKeys = ['uuid', 'kind', 'type', 'size_bytes', 'name', 'url'];
+    for (const key of serverKeys) {
+      assert.match(
+        appScript,
+        new RegExp(`result\\.${key}\\b`),
+        `前端应读取 result.${key}`,
+      );
+    }
+    // 前端不得读取服务端不发的键(防止历史里存 undefined)
+    for (const phantom of ['result.token', 'result.ossKey', 'result.complete_token']) {
+      assert.ok(!appScript.includes(phantom), `不应读取不存在的 ${phantom}`);
+    }
+  });
+
+  test('超匿名档且未登录:前端拒发请求(与服务端 authorizeUploadSize 对齐)', async () => {
+    const response = await worker.fetch(
+      new Request('https://s.example/', { headers: { Accept: 'text/html' } }),
+      env, { waitUntil: () => {} },
+    );
+    const html = await response.text();
+    assert.match(
+      html,
+      /file\.size > CONFIG\.anonMax && !\(auth && auth\.isAuthenticated\(\)\)/,
+      '引擎必须先于任何网络请求做本地档位预检',
+    );
+    assert.match(html, /err\.needsLogin = true/, '预检失败标记 needsLogin 供 UI 引导登录');
+  });
+
+  test('FormData 里 file 必须最后 append(OSS PostObject 协议)', async () => {
+    const response = await worker.fetch(
+      new Request('https://s.example/', { headers: { Accept: 'text/html' } }),
+      env, { waitUntil: () => {} },
+    );
+    const html = await response.text();
+    const fieldsLoop = html.indexOf('for (const [fieldName, value] of Object.entries(fields))');
+    const fileAppend = html.indexOf('form.append("file", file, file.name)');
+    assert.ok(fieldsLoop > -1 && fileAppend > fieldsLoop, 'file 必须在 fields 之后 append');
+  });
+});
+
 describe('estimateMarkdownTokens', () => {
   test('按空白切分计数', () => {
     assert.equal(estimateMarkdownTokens('a b c'), 3);

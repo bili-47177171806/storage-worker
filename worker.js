@@ -1381,31 +1381,175 @@ async function explainFailure(status, bodyText, file) {
     return;
   }
   if (status === 400) {
-    showAlert("error", prefix + detail ? prefix + "请求被拒绝:" + detail : prefix + "请求被拒绝,请检查文件名与大小。");
+    if (detail) {
+      showAlert("error", prefix + "请求被拒绝:" + detail);
+    } else {
+      showAlert("error", prefix + "请求被拒绝,请检查文件名与大小。");
+    }
     return;
   }
   showAlert("error", prefix + "上传失败(HTTP " + status + ")" + (detail ? ":" + detail : ""));
 }
 
-/* ---------- stub until commits 4–6 wire real engines ---------- */
-window.__STORAGE_UPLOAD_FILE__ = async function uploadOne(file) {
-  throw new Error("上传引擎尚未就绪");
-};
+/* ---------- JSON POST helper (init / complete) ---------- */
+async function jsonPost(path, body, token) {
+  const headers = { "Content-Type": "application/json" };
+  if (token) headers.Authorization = "Bearer " + token;
+  let res;
+  try {
+    res = await fetch(CONFIG.origin + path, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(body),
+    });
+  } catch {
+    throw new Error("网络错误,请检查连接后重试");
+  }
+  const text = await res.text();
+  if (!res.ok) {
+    const err = new Error("HTTP " + res.status);
+    err.status = res.status;
+    err.bodyText = text;
+    throw err;
+  }
+  let data;
+  try { data = JSON.parse(text); } catch {
+    throw new Error("服务端返回了无法解析的响应");
+  }
+  return data;
+}
 
+/* ---------- direct upload engine (SEKAI v2; blueprint: nightcord _uploadDirectV2) ---------- */
+const XHR_TIMEOUT_MS = 900000; // CF edge → OSS can be slow with large bodies
+
+/**
+ * Runs the SEKAI v2 direct-upload handshake for one File:
+ * init → FormData POST to the upload gateway (file appended last, per
+ * OSS PostObject) → complete. Progress is honest: the XHR byte ratio is
+ * real (the body goes gateway → OSS without passing this Worker); while
+ * complete is pending we show a spinner and say so instead of creeping.
+ *
+ * Resolves with the metadata written to localStorage history.
+ */
+async function uploadDirectV2(file, onPhase) {
+  if (file.size > CONFIG.anonMax && !(auth && auth.isAuthenticated())) {
+    // Refuse before any request: server would 401 these anyway.
+    const err = new Error(
+      "超过未登录大小上限(" + formatBytes(CONFIG.anonMax) + "),请先登录 SEKAI Pass。",
+    );
+    err.needsLogin = true;
+    throw err;
+  }
+
+  onPhase("transfer", 0);
+  const init = await jsonPost("/v2/upload/init", {
+    name: file.name,
+    type: file.type || "application/octet-stream",
+    size: file.size,
+    kind: "file",
+  }, auth ? await auth.getAccessToken() : null);
+
+  const fields = (init.upload && init.upload.fields) || {};
+  const form = new FormData();
+  for (const [fieldName, value] of Object.entries(fields)) {
+    form.append(fieldName, String(value));
+  }
+  form.append("file", file, file.name); // OSS PostObject: file must come last
+
+  await xhrSend({
+    method: (init.upload && init.upload.method) || "POST",
+    url: init.upload && init.upload.url,
+    body: form,
+    timeout: XHR_TIMEOUT_MS,
+    onProgress: (pct) => onPhase("transfer", pct),
+  });
+
+  onPhase("confirm", 100);
+  const result = await jsonPost("/v2/upload/complete", { token: init.complete_token },
+    auth ? await auth.getAccessToken() : null);
+
+  // History fields mirror the complete response's real fields.
+  return {
+    uuid: result.uuid,
+    kind: result.kind || "file",
+    type: result.type || file.type || "application/octet-stream",
+    name: result.name || file.name,
+    size_bytes: Number(result.size_bytes) || file.size,
+    url: CONFIG.r2Host + (result.url || ("/files/" + result.uuid)),
+    created: new Date().toISOString(),
+  };
+}
+
+/** Minimal XHR wrapper: resolves on 2xx, rejects with .status otherwise. */
+function xhrSend({ method, url, body, timeout, onProgress }) {
+  return new Promise((resolve, reject) => {
+    if (!url) { reject(new Error("上传网关地址缺失")); return; }
+    const xhr = new XMLHttpRequest();
+    xhr.open(method, url, true);
+    xhr.timeout = timeout;
+    if (onProgress) {
+      xhr.upload.addEventListener("progress", (e) => {
+        if (e.lengthComputable && e.total > 0) {
+          onProgress(Math.min(100, Math.floor((e.loaded / e.total) * 100)));
+        }
+      });
+    }
+    xhr.addEventListener("load", () => {
+      if (xhr.status >= 200 && xhr.status < 300) { resolve(xhr); return; }
+      const err = new Error("HTTP " + xhr.status);
+      err.status = xhr.status;
+      err.bodyText = xhr.responseText || "";
+      reject(err);
+    });
+    xhr.addEventListener("error", () => reject(new Error("网络错误,请检查连接后重试")));
+    xhr.addEventListener("abort", () => reject(new Error("上传已取消")));
+    xhr.addEventListener("timeout", () => reject(new Error("上传超时,请重试或换更小的文件")));
+    xhr.send(body);
+  });
+}
+
+window.__STORAGE_UPLOAD_FILE__ = uploadDirectV2;
+
+/* ---------- queue processing: per-file phase labels, serial ---------- */
 async function processFiles(files) {
   if (busy) { showAlert("warning", "已有任务在上传中,请等待完成。"); return; }
   const list = Array.from(files || []);
   if (!list.length) return;
   busy = true;
   clearAlert();
-  setQueueState("排队中", "busy");
-  for (const file of list) {
+  const total = list.length;
+  for (let i = 0; i < total; i++) {
+    const file = list[i];
+    const seq = total > 1 ? "(" + (i + 1) + "/" + total + ") " : "";
+    setQueueState("上传中", "busy");
+    els.queueSection.hidden = false;
+    els.progressWrap.hidden = false;
+    els.progressLabel.textContent = seq + file.name;
+    els.queueState.textContent = "上传中";
     try {
-      await window.__STORAGE_UPLOAD_FILE__(file);
+      const entry = await window.__STORAGE_UPLOAD_FILE__(file, (phase, pct) => {
+        if (phase === "transfer") {
+          setProgress(pct, seq + file.name, "transfer");
+          els.queueState.textContent = "传输中";
+        } else if (phase === "confirm") {
+          // Real state: bytes are at the gateway, server verification pending.
+          setProgress(100, seq + file.name + " · 服务端确认中…", "confirm");
+          els.queueState.textContent = "确认中";
+        }
+      });
+      const done = readHistory();
+      done.unshift(entry);
+      writeHistory(done);
+      renderHistory();
+      setQueueState("完成", "ok");
+      showAlert("success", seq + file.name + " 上传成功,链接已加入下方记录。");
     } catch (err) {
       console.error(err);
-      if (!els.feedbackSlot.firstChild) {
-        showAlert("error", file.name + ":" + (err && err.message ? err.message : "上传失败"));
+      setQueueState("失败", "error");
+      if (err && err.status) {
+        await explainFailure(err.status, err.bodyText || "", file);
+      } else if (!els.feedbackSlot.firstChild) {
+        showAlert("error", seq + file.name + ":" + (err && err.message ? err.message : "上传失败"));
       }
     }
   }
