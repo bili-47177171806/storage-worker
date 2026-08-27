@@ -6,13 +6,47 @@ No bucket names, private endpoints, or AccessKey material are hardcoded in `work
 
 ## Features
 
+- **Web upload page**: opening `storage.*` in a browser now serves a first-party upload UI — anonymous uploads up to 512 MiB, SEKAI Pass login for larger files (direct up to 800 MiB, multipart beyond), upload history kept in `localStorage`
 - **SEKAI v2 direct upload**: Worker signs, a dedicated upload gateway carries the file body to OSS, Worker confirms
 - **Multipart direct upload** for authenticated large-file clients
 - Exact-key gallery manifest upload through `POST /v2/upload/gallery/init`
 - Streaming PostObject (avoids buffering whole files in the isolate)
 - Hard host separation: `storage.*` API only, `upload.*` signed upload bodies only, `r2.*` downloads only
 - v2 object **meta** stored on OSS object metadata (`x-oss-meta-sekai-*`)
-- Root **API docs** as HTML / JSON / Markdown (`Accept` / `?format=`)
+- Root **API docs** as HTML / JSON / Markdown (`Accept` / `?format=`); machine traffic is never redirected to the UI
+
+## Web upload page
+
+`GET /` with a browser `Accept: text/html` serves the upload UI (`GET /auth/callback` too, for the
+OAuth round-trip). Everything an API client relies on is unchanged: `?json`, `?markdown`, `?md`,
+`?format=…`, a missing `Accept` header, and `GET /v2` / `GET /docs` all still return the API docs.
+
+The page is single-file HTML with the shared `@25-ji-code-de/sekai-auth` SDK and sekai-design
+tokens embedded by `scripts/embed-vendor.mjs` (hash-pinned in `test/vendor-pin.test.mjs`; run
+`npm run vendor:check`). Uploaded files are public; the page keeps a **local-only** history
+(`storage_upload_history_v1` in `localStorage`, capped at 50 entries — removing an entry never
+deletes the server-side object).
+
+Sizes at a glance:
+
+| State | Limit | Path |
+|---|---|---|
+| Anonymous | ≤ 512 MiB | direct upload |
+| Logged in (SEKAI Pass) | ≤ 800 MiB | direct upload |
+| Logged in (SEKAI Pass) | > 800 MiB | multipart (batch-signed PUT parts) |
+
+### Enabling login (`SEKAI_OAUTH_CLIENT_ID`)
+
+1. Register a **first-party public client** with SEKAI Pass (PKCE only, no client secret):
+   - redirect URIs: `https://storage.example.com/auth/callback` (plus
+     `http://127.0.0.1:8787/auth/callback` for local `wrangler dev`)
+   - scope: `openid profile`
+2. Add the issued client id to `[vars]`:
+   `SEKAI_OAUTH_CLIENT_ID = "storage_client"`
+3. Redeploy. Without the variable the page stays anonymous-only and shows
+   “登录功能未配置” instead of a broken login button.
+
+No new secrets are introduced; > 512 MiB uploads keep using the existing `AUTH_DB` binding.
 
 ## Quick start
 
@@ -59,6 +93,7 @@ Bind your public hostname(s) to this Worker in the Cloudflare dashboard.
 | `PUBLIC_R2_HOST` | public media | `[vars]` | Public media host that directly reverse-proxies OSS |
 | `TERMS_URL` | no | `[vars]` | Public terms URL shown in API docs |
 | `ABUSE_REPORT_EMAIL` | no | `[vars]` | Abuse contact shown in API docs / README |
+| `SEKAI_OAUTH_CLIENT_ID` | no | `[vars]` | Public client id enabling the web upload page's login button; unset = anonymous-only page |
 | `AUTH_DB` | no** | `[[d1_databases]]` | SEKAI Pass D1 (`sekai_pass_db`); required for Multipart and uploads > 512 MiB |
 
 \* Required only when `OSS_AKS` is not set.
@@ -79,7 +114,8 @@ GET {SIGN_BACKEND}/File/GetOssPolicy2Signature?userid={id}&bucket={bucket}
 
 | | |
 |--|--|
-| HTML | `GET /` with `Accept: text/html` |
+| Web upload UI | `GET /` with a browser `Accept: text/html` (see above) |
+| HTML docs | `GET /?format=html` |
 | Plain text | `GET /` without an `Accept` header |
 | JSON | `GET /?json` or `Accept: application/json` |
 | Markdown | `GET /?markdown`, `GET /?md`, or `Accept: text/markdown` |

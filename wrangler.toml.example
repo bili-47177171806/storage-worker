@@ -41,6 +41,11 @@ PUBLIC_R2_HOST = "https://media.example.com"
 TERMS_URL = "https://example.com/terms"
 # Abuse reports mailbox (shown in API docs / README). Leave unset until you have one.
 # ABUSE_REPORT_EMAIL = "abuse@example.com"
+# SEKAI Pass public client enabling the web upload page's "login" button.
+# Register a first-party public client (PKCE, no secret) with redirect URIs:
+#   https://storage.example.com/auth/callback  (and http://127.0.0.1:8787/auth/callback for dev)
+# scope: openid profile. Unset = page stays anonymous-only ("登录功能未配置").
+# SEKAI_OAUTH_CLIENT_ID = "storage_client"
 
 # SEKAI Pass D1 — required only for uploads above the 512 MiB anonymous cap.
 # Anonymous uploads (<= 512 MiB) do not touch this binding.
