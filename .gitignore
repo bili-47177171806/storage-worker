@@ -12,6 +12,7 @@ node_modules/
 wrangler.toml
 wrangler.toml.local
 wrangler.*.local.toml
+wrangler.local.toml
 
 # OS / editor
 .DS_Store
