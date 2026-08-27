@@ -1508,7 +1508,173 @@ function xhrSend({ method, url, body, timeout, onProgress }) {
   });
 }
 
-window.__STORAGE_UPLOAD_FILE__ = uploadDirectV2;
+/* ---------- multipart upload engine (>directMax, login-only) ----------
+ * Blueprint: nightcord file-upload-service._uploadMultipartV2.
+ * The multipart_sts credential route is deliberately ignored: this client
+ * always uses the presigned-PUT compatibility path (batch ≤20 part numbers,
+ * PUT each byte range to the upload gateway, read the exposed ETag).
+ */
+const MULTIPART_SIGN_BATCH = 20; // server constant: MULTIPART_SIGN_BATCH_MAX
+const MULTIPART_MAX_CONCURRENCY = 4;
+
+/** Fixed-size worker pool over items, preserving result order. */
+async function runLimited(items, limit, iteratee) {
+  const results = new Array(items.length);
+  let next = 0;
+  const workers = Array.from(
+    { length: Math.max(1, Math.min(limit, items.length)) },
+    async () => {
+      while (next < items.length) {
+        const index = next;
+        next += 1;
+        results[index] = await iteratee(items[index], index);
+      }
+    },
+  );
+  await Promise.all(workers);
+  return results;
+}
+
+/** PUT one part to its presigned URL; resolves {part_number, etag}. */
+function putPart(part, blob, onPartLoaded) {
+  return new Promise((resolve, reject) => {
+    const upload = part && part.upload;
+    if (!upload || !upload.url) { reject(new Error("分片上传地址缺失")); return; }
+    const xhr = new XMLHttpRequest();
+    xhr.open(upload.method || "PUT", upload.url, true);
+    xhr.timeout = XHR_TIMEOUT_MS;
+    xhr.upload.addEventListener("progress", (e) => {
+      if (e.lengthComputable && e.total > 0) {
+        onPartLoaded(Math.min(e.loaded, e.total));
+      }
+    });
+    xhr.upload.addEventListener("load", () => onPartLoaded(blob.size));
+    xhr.addEventListener("load", () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        // The gateway must expose ETag (UPLOAD_CORS_HEADERS) or merge is impossible.
+        const etag = xhr.getResponseHeader("ETag");
+        if (!etag) { reject(new Error("存储网关未返回分片 ETag,无法合并分片")); return; }
+        resolve({ part_number: Number(part.part_number), etag });
+        return;
+      }
+      const err = new Error("HTTP " + xhr.status);
+      err.status = xhr.status;
+      err.bodyText = xhr.responseText || "";
+      reject(err);
+    });
+    xhr.addEventListener("error", () => reject(new Error("网络错误,请检查连接后重试")));
+    xhr.addEventListener("abort", () => reject(new Error("上传已取消")));
+    xhr.addEventListener("timeout", () => reject(new Error("上传超时,请重试或换更小的文件")));
+    xhr.send(blob);
+  });
+}
+
+/**
+ * SEKAI v2 multipart handshake for one File (login required):
+ * init → per-batch presigned PUTs (Σ real part bytes / total, capped at 99
+ * while complete is pending) → complete. Aborts server-side parts
+ * fire-and-forget on any failure so orphaned parts don't linger.
+ *
+ * Resolves with the metadata written to localStorage history.
+ */
+async function uploadMultipartV2(file, onPhase, token) {
+  if (!token) {
+    const err = new Error("大文件上传需要先登录 SEKAI Pass。");
+    err.needsLogin = true;
+    throw err;
+  }
+
+  onPhase("transfer", 0);
+  const init = await jsonPost("/v2/upload/multipart/init", {
+    name: file.name,
+    type: file.type || "application/octet-stream",
+    size: file.size,
+    kind: "file",
+  }, token);
+
+  const multipartToken = init.multipart_token;
+  const partSize = Number(init.part_size);
+  const partCount = Number(init.part_count);
+  if (!multipartToken || !Number.isSafeInteger(partSize) || partSize <= 0 ||
+      !Number.isSafeInteger(partCount) || partCount <= 0) {
+    throw new Error("服务端返回了无效的分片参数");
+  }
+  const concurrency = Math.max(1, Math.min(MULTIPART_MAX_CONCURRENCY,
+    Number(init.recommended_concurrency) || 2));
+
+  const loadedByPart = new Map();
+  const emitProgress = () => {
+    let loaded = 0;
+    for (const value of loadedByPart.values()) loaded += value;
+    // Cap at 99: the final merge happens inside complete, shown as its own phase.
+    onPhase("transfer", Math.min(99, Math.floor((loaded / file.size) * 100)));
+  };
+
+  try {
+    const completedParts = [];
+    for (let start = 1; start <= partCount; start += MULTIPART_SIGN_BATCH) {
+      const partNumbers = [];
+      for (let n = start; n <= Math.min(partCount, start + MULTIPART_SIGN_BATCH - 1); n++) {
+        partNumbers.push(n);
+      }
+      const signed = await jsonPost("/v2/upload/multipart/parts",
+        { token: multipartToken, part_numbers: partNumbers }, token);
+      const batchParts = (signed && signed.parts) || [];
+      const uploaded = await runLimited(batchParts, concurrency, async (part) => {
+        const partNumber = Number(part.part_number);
+        const begin = (partNumber - 1) * partSize;
+        const blob = file.slice(begin, Math.min(file.size, begin + partSize));
+        return putPart(part, blob, (loaded) => {
+          loadedByPart.set(partNumber, Math.min(loaded, blob.size));
+          emitProgress();
+        });
+      });
+      completedParts.push(...uploaded);
+    }
+
+    onPhase("merge", 100);
+    const result = await jsonPost("/v2/upload/multipart/complete",
+      { token: multipartToken, parts: completedParts }, token);
+
+    // History fields mirror multipartResult's real fields (same shape as direct).
+    return {
+      uuid: result.uuid,
+      kind: result.kind || "file",
+      type: result.type || file.type || "application/octet-stream",
+      name: result.name || file.name,
+      size_bytes: Number(result.size_bytes) || file.size,
+      url: CONFIG.r2Host + (result.url || ("/files/" + result.uuid)),
+      created: new Date().toISOString(),
+    };
+  } catch (err) {
+    // Fire-and-forget: a failed abort must not mask the original error.
+    jsonPost("/v2/upload/multipart/abort", { token: multipartToken }, token).catch(() => {});
+    throw err;
+  }
+}
+
+/**
+ * Route one File through the right SEKAI v2 engine:
+ * ≤directMax → single-shot direct upload; larger → multipart (login only).
+ * Anonymous files above anonMax are refused before any request
+ * (aligned with the server's authorizeUploadSize / MULTIPART_REQUIRE_AUTH).
+ */
+async function uploadFileV2(file, onPhase) {
+  if (file.size > CONFIG.directMax) {
+    if (!(auth && auth.isAuthenticated())) {
+      const err = new Error(
+        "超过直接上传上限(" + formatBytes(CONFIG.directMax) +
+        "),请先登录 SEKAI Pass 后再上传更大的文件。",
+      );
+      err.needsLogin = true;
+      throw err;
+    }
+    return uploadMultipartV2(file, onPhase, await auth.getAccessToken());
+  }
+  return uploadDirectV2(file, onPhase);
+}
+
+window.__STORAGE_UPLOAD_FILE__ = uploadFileV2;
 
 /* ---------- queue processing: per-file phase labels, serial ---------- */
 async function processFiles(files) {
@@ -1531,6 +1697,10 @@ async function processFiles(files) {
         if (phase === "transfer") {
           setProgress(pct, seq + file.name, "transfer");
           els.queueState.textContent = "传输中";
+        } else if (phase === "merge") {
+          // Multipart only: all parts are on OSS, the server is merging them.
+          setProgress(100, seq + file.name + " · 合并分片中…", "confirm");
+          els.queueState.textContent = "合并中";
         } else if (phase === "confirm") {
           // Real state: bytes are at the gateway, server verification pending.
           setProgress(100, seq + file.name + " · 服务端确认中…", "confirm");

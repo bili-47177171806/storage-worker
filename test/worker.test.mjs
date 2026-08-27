@@ -564,6 +564,94 @@ describe('登录接线契约 —— 与嵌入的 sekai-auth SDK 真实 API 对�
   });
 });
 
+describe('分片引擎契约 —— 与服务端 multipart 路由真实协议对齐', () => {
+  const env = {
+    OSS_BUCKET: 'bucket',
+    OSS_ENDPOINT: 'oss.example',
+    OSS_AKID: 'access-id',
+    OSS_AKS: 'access-secret',
+    PUBLIC_STORAGE_HOST: 'https://s.example',
+    PUBLIC_R2_HOST: 'https://r2.example',
+    PUBLIC_UPLOAD_HOST: 'https://upload.example',
+  };
+
+  async function pageHtml() {
+    const response = await worker.fetch(
+      new Request('https://s.example/', { headers: { Accept: 'text/html' } }),
+      env, { waitUntil: () => {} },
+    );
+    return response.text();
+  }
+
+  test('调度器按 directMax 分路:超过走 multipart 且必须已登录', async () => {
+    const html = await pageHtml();
+    const dispatch = html.match(/async function uploadFileV2[\s\S]*?\n\}/)?.[0] ?? '';
+    assert.ok(dispatch.includes('uploadFileV2'), '调度器存在');
+    assert.match(dispatch, /file\.size > CONFIG\.directMax/, '按 directMax 分路');
+    assert.match(dispatch, /!\(auth && auth\.isAuthenticated\(\)\)/, '未登录不发 multipart 请求');
+    assert.match(dispatch, /err\.needsLogin = true/, 'needsLogin 标记供 UI 引导');
+    assert.match(dispatch, /return uploadMultipartV2\(file, onPhase, await auth\.getAccessToken\(\)\)/);
+    assert.match(dispatch, /return uploadDirectV2\(file, onPhase\)/);
+    assert.match(html, /window\.__STORAGE_UPLOAD_FILE__ = uploadFileV2;/, '入口换成调度器');
+  });
+
+  test('multipart 读取的 init 响应字段与服务端真实返回键一致', async () => {
+    // 服务端 initSekaiV2MultipartUpload ok() 返回:uuid key url part_size
+    // part_count recommended_concurrency expires_at multipart_token [multipart_sts]
+    const html = await pageHtml();
+    const engine = html.match(/async function uploadMultipartV2[\s\S]*?\n\}/)?.[0] ?? '';
+    for (const key of ['multipart_token', 'part_size', 'part_count', 'recommended_concurrency']) {
+      assert.match(engine, new RegExp(`(?:init|Number\\(init)\\.${key}`), `应读取 init.${key}`);
+    }
+    assert.ok(!engine.includes('multipart_sts'), '刻意忽略 STS 凭据路线');
+    assert.ok(!engine.includes('result.token') && !engine.includes('result.ossKey'),
+      '不得读取服务端不发的幽灵键');
+    // multipartResult 与直传 complete 同构,前端读同一组真实键
+    for (const key of ['uuid', 'kind', 'type', 'size_bytes', 'name', 'url']) {
+      assert.match(engine, new RegExp(`result\\.${key}\\b`), `应读取 result.${key}`);
+    }
+  });
+
+  test('分片批大小与并发钳制照服务端契约', async () => {
+    const html = await pageHtml();
+    assert.match(html, /const MULTIPART_SIGN_BATCH = 20;/,
+      '服务端 MULTIPART_SIGN_BATCH_MAX = 20');
+    assert.match(html, /MULTIPART_MAX_CONCURRENCY = 4;/);
+    assert.match(
+      html,
+      /Math\.max\(1, Math\.min\(MULTIPART_MAX_CONCURRENCY,\s*\n?\s*Number\(init\.recommended_concurrency\) \|\| 2\)\)/,
+      '并发 = max(1, min(4, recommended_concurrency || 2))',
+    );
+  });
+
+  test('分片 PUT 从响应头取 ETag;缺失即终止(OSS 合并必需)', async () => {
+    const html = await pageHtml();
+    const putPart = html.match(/function putPart[\s\S]*?\n\}/)?.[0] ?? '';
+    assert.match(putPart, /getResponseHeader\("ETag"\)/);
+    assert.match(putPart, /ETag,无法合并分片/, 'ETag 缺失必须报错而非静默');
+    assert.match(putPart, /part_number: Number\(part\.part_number\), etag/);
+  });
+
+  test('失败路径:fire-and-forget abort,不吞原始错误', async () => {
+    const html = await pageHtml();
+    const engine = html.match(/async function uploadMultipartV2[\s\S]*?\n\}/)?.[0] ?? '';
+    assert.match(engine, /\/v2\/upload\/multipart\/abort/);
+    assert.match(engine, /\.catch\(\(\) => \{\}\)/, 'abort 失败静默');
+    assert.match(engine, /throw err/, '原始错误必须继续抛出');
+  });
+
+  test('批循环:每批 ≤20 片号;进度取 Σ已传字节比(诚实进度)', async () => {
+    const html = await pageHtml();
+    const engine = html.match(/async function uploadMultipartV2[\s\S]*?\n\}/)?.[0] ?? '';
+    assert.match(engine, /start \+= MULTIPART_SIGN_BATCH/);
+    assert.match(engine, /start <= partCount/, '覆盖全部片');
+    assert.match(engine, /loadedByPart/, '按分片累计真实字节');
+    assert.match(engine, /Math\.min\(99, Math\.floor\(\(loaded \/ file\.size\) \* 100\)\)/,
+      '传输期封顶 99%,合并是独立阶段');
+    assert.match(engine, /file\.slice\(begin, Math\.min\(file\.size, begin \+ partSize\)\)/);
+  });
+});
+
 describe('estimateMarkdownTokens', () => {
   test('按空白切分计数', () => {
     assert.equal(estimateMarkdownTokens('a b c'), 3);
