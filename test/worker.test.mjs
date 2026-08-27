@@ -494,6 +494,76 @@ describe('直传引擎契约 —— 前端读取的 complete 响应字段必须�
   });
 });
 
+describe('登录接线契约 —— 与嵌入的 sekai-auth SDK 真实 API 对齐', () => {
+  const env = {
+    OSS_BUCKET: 'bucket',
+    OSS_ENDPOINT: 'oss.example',
+    OSS_AKID: 'access-id',
+    OSS_AKS: 'access-secret',
+    PUBLIC_STORAGE_HOST: 'https://s.example',
+    PUBLIC_R2_HOST: 'https://r2.example',
+    PUBLIC_UPLOAD_HOST: 'https://upload.example',
+  };
+
+  async function pageHtml() {
+    const response = await worker.fetch(
+      new Request('https://s.example/', { headers: { Accept: 'text/html' } }),
+      env, { waitUntil: () => {} },
+    );
+    return response.text();
+  }
+
+  test('SDK 源文真的被注入(回归:曾有校验无注入的 bug)', async () => {
+    const html = await pageHtml();
+    const firstScript = html.match(/<script>([\s\S]*?)<\/script>/)?.[1] ?? '';
+    // SDK 的 IIFE 开头与全局挂载尾锚都是 vendor-pin 已验证的真实特征
+    assert.match(firstScript, /\(function \(global\) \{/, 'SDK 源文必须在第一个 script 内');
+    assert.match(firstScript, /global\.SekaiAuthSDK = SekaiAuthSDK;/, 'SDK 全局挂载必须存在');
+  });
+
+  test('SDK 全局名与解构方式与 vendor 实际导出一致', async () => {
+    const html = await pageHtml();
+    assert.match(html, /window\.SekaiAuthSDK/, '注入脚本挂载 SekaiAuthSDK');
+    assert.match(
+      html,
+      /const \{ SekaiAuth, SEKAI_PASS_ENDPOINTS \} = window\.SekaiAuthSDK;/,
+      'app 脚本按 SDK 实际导出名解构',
+    );
+  });
+
+  test('storagePrefix / redirectUri / endpoints 按计划与 SDK 常量接线', async () => {
+    const html = await pageHtml();
+    assert.match(html, /storagePrefix: "storage_pass_"/);
+    assert.match(html, /redirectUri: CONFIG\.origin \+ "\/auth\/callback"/);
+    // endpoints 必须取自 SDK 冻结常量(SEKAI_PASS_ENDPOINTS),不得手写 URL 漂移
+    for (const ep of ['authorize', 'token', 'userinfo', 'revoke']) {
+      assert.match(html, new RegExp(`${ep}: SEKAI_PASS_ENDPOINTS\\.${ep}`));
+    }
+  });
+
+  test('callback 路径:handleCallback → replaceState("/") → 刷新 UI;失败有文案', async () => {
+    const html = await pageHtml();
+    assert.match(html, /location\.pathname === "\/auth\/callback"/);
+    assert.match(html, /auth\.handleCallback\(\)/);
+    assert.match(html, /history\.replaceState\(\{\}, "", "\/"\)/);
+    assert.match(html, /登录会话已失效/);
+  });
+
+  test('refreshAuthUI:先画缓存再后台刷新;无缓存且刷新失败回匿名态', async () => {
+    const html = await pageHtml();
+    assert.match(html, /auth\.getCachedUser\(\)/);
+    assert.match(html, /getUserInfo\(\{ cache: true \}\)/);
+    assert.match(html, /登录状态已过期,请重新登录。/, 'onAuthExpired 有提示');
+  });
+
+  test('未配置 clientId:登录按钮不渲染,注明未配置,不产生必败跳转', async () => {
+    // env 不注入 SEKAI_OAUTH_CLIENT_ID → injectUploadScripts 走注释分支
+    const html = await pageHtml();
+    assert.match(html, /SEKAI_OAUTH_CLIENT_ID not configured/);
+    assert.match(html, /登录功能未配置/);
+  });
+});
+
 describe('estimateMarkdownTokens', () => {
   test('按空白切分计数', () => {
     assert.equal(estimateMarkdownTokens('a b c'), 3);

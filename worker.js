@@ -1645,17 +1645,112 @@ els.clearHistoryBtn.addEventListener("click", () => {
   renderHistory();
 });
 
-/* ---------- auth status placeholder (wired in commit 5) ---------- */
-let auth = null; // SekaiAuth instance, assigned in commit 5
+/* ---------- auth (SekaiAuthSDK, injected above) ---------- */
+let auth = null;
+
 function renderAnonymous() {
   els.authStatus.innerHTML = "";
   const pill = document.createElement("span");
   pill.className = "sekai-badge sekai-badge--pill";
   pill.textContent = "未登录 · 可传最大 " + formatBytes(CONFIG.anonMax);
   els.authStatus.appendChild(pill);
-  /* 登录按钮在 commit 5 接线;此版本始终匿名态 */
+  if (CLIENT_ID) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "sekai-btn sekai-btn--identity sekai-btn--sm";
+    btn.style.marginLeft = "var(--sekai-space-sm)";
+    btn.textContent = "使用 SEKAI Pass 登录";
+    btn.addEventListener("click", () => { auth.login(); });
+    els.authStatus.appendChild(btn);
+  } else {
+    const note = document.createElement("span");
+    note.className = "sekai-card__desc";
+    note.style.marginLeft = "var(--sekai-space-sm)";
+    note.textContent = "(登录功能未配置)";
+    els.authStatus.appendChild(note);
+  }
 }
-renderAnonymous();
+
+function renderLoggedIn(user) {
+  els.authStatus.innerHTML = "";
+  const pill = document.createElement("span");
+  pill.className = "sekai-badge sekai-badge--pill";
+  const profile = user && auth.normalizeProfile ? auth.normalizeProfile(user) : null;
+  pill.textContent = "已登录 · " + ((profile && profile.displayName) || "SEKAI 用户") +
+    " · 最大 " + formatBytes(CONFIG.directMax);
+  els.authStatus.appendChild(pill);
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "sekai-btn sekai-btn--ghost sekai-btn--sm";
+  btn.style.marginLeft = "var(--sekai-space-sm)";
+  btn.textContent = "登出";
+  btn.addEventListener("click", async () => {
+    await auth.logout(); // best-effort revoke + clear local; no redirect
+    renderAnonymous(); // keep the SDK instance — it's reusable after logout
+  });
+  els.authStatus.appendChild(btn);
+}
+
+function initAuth() {
+  if (!CLIENT_ID || !window.SekaiAuthSDK) {
+    renderAnonymous();
+    return;
+  }
+  const { SekaiAuth, SEKAI_PASS_ENDPOINTS } = window.SekaiAuthSDK;
+  auth = new SekaiAuth({
+    clientId: CLIENT_ID,
+    redirectUri: CONFIG.origin + "/auth/callback",
+    scope: "openid profile",
+    endpoints: {
+      authorize: SEKAI_PASS_ENDPOINTS.authorize,
+      token: SEKAI_PASS_ENDPOINTS.token,
+      userinfo: SEKAI_PASS_ENDPOINTS.userinfo,
+      revoke: SEKAI_PASS_ENDPOINTS.revoke,
+    },
+    storagePrefix: "storage_pass_",
+    onAuthExpired: () => {
+      auth = null;
+      renderAnonymous();
+      showAlert("warning", "登录状态已过期,请重新登录。");
+    },
+  });
+
+  if (location.pathname === "/auth/callback") {
+    auth.handleCallback()
+      .then(() => {
+        history.replaceState({}, "", "/");
+        return refreshAuthUI();
+      })
+      .catch(() => {
+        // Includes opening the callback URL in a fresh tab (state mismatch).
+        showAlert("error", "登录会话已失效,请重新点击登录。");
+        renderAnonymous();
+      });
+    return;
+  }
+  refreshAuthUI();
+}
+
+async function refreshAuthUI() {
+  if (!auth || !auth.isAuthenticated()) {
+    auth = null;
+    renderAnonymous();
+    return;
+  }
+  // Draw the cached profile immediately; refresh in the background.
+  const cached = auth.getCachedUser();
+  if (cached) renderLoggedIn(cached);
+  const fresh = await auth.getUserInfo({ cache: true });
+  if (fresh) {
+    renderLoggedIn(fresh);
+  } else if (!cached) {
+    // Token present but userinfo unusable — treat as anonymous.
+    auth = null;
+    renderAnonymous();
+  }
+}
+
+initAuth();
 
 renderHistory();
 })();
@@ -1672,7 +1767,7 @@ function injectUploadScripts(html, c) {
     ? `window.__SEKAI_STORAGE_CLIENT_ID__ = ${JSON.stringify(clientId)};`
     : `/* SEKAI_OAUTH_CLIENT_ID not configured — login stays disabled */`;
   return html
-    .replace("/*__UPLOAD_SDK__*/", () => clientIdVar)
+    .replace("/*__UPLOAD_SDK__*/", () => sdkSource + "\n" + clientIdVar)
     .replace("/*__UPLOAD_APP__*/", () => UPLOAD_APP_SCRIPT);
 }
 
