@@ -110,6 +110,41 @@ GET {SIGN_BACKEND}/File/GetOssPolicy2Signature?userid={id}&bucket={bucket}
 
 ## API (summary)
 
+### Private CSP report archive
+
+`POST /internal/csp-reports` accepts sanitized batches from Nightcord's Pages
+Function over a Service binding. Set a shared `CSP_REPORT_TOKEN` secret (at least
+32 characters) on this Worker and the Pages project. Requests use Bearer
+authentication; the secret is never sent to browsers. Each batch has
+`{version: 1, origin, reports: [...]}` with at most 20 reports and a bounded body.
+
+Bind a dedicated private R2 bucket as `CSP_REPORTS_BUCKET`. Keep both its public
+`r2.dev` URL and custom domains disabled. Reports are stored at
+`CSPReports/nightcord/YYYY-MM-DD/<uuid>.json`, using UTC dates. The archive is
+separate from uploaded media and does not use the media OSS credentials. Only the
+document origin/path, blocked resource origin/path or scheme, directive,
+disposition, and server receipt time are retained. Queries, fragments, URL
+credentials, policy nonces, samples, cookies and IP addresses are not archived.
+A failed write returns 503; a successful write returns 201.
+
+With the same Bearer authentication, `GET /internal/csp-reports?date=YYYY-MM-DD`
+lists up to 100 keys and a continuation `cursor`; pass `cursor` to get the next
+page. `GET /internal/csp-reports?key=<key>` reads one batch. Responses are
+`no-store` and do not grant cross-origin browser access. Archive entries are
+untrusted browser diagnostics, not proof that an attack occurred.
+
+To export a day's reports and summarize repeated directives/resources:
+
+```powershell
+$env:CSP_REPORT_TOKEN = '<shared secret>'
+node scripts/export-csp-reports.mjs --date 2026-11-28
+```
+
+Alternatively pass `--token-file path/to/ignored-secrets.json` containing
+`CSP_REPORT_TOKEN`. The output defaults to `.wrangler/csp-reports/<date>.jsonl`.
+`--base` selects another deployment. The archive has no automatic expiry;
+delete this dedicated prefix or configure an R2 lifecycle rule after analysis.
+
 ### Docs
 
 | | |

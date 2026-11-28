@@ -18,6 +18,7 @@
  */
 
 import { authenticate } from "@25-ji-code-de/sekai-worker-kit";
+import { handleCspReports } from "./csp-reports.js";
 
 const SAFE_USERIDS = new Set(["public", "shared", "open"]);
 
@@ -335,6 +336,10 @@ export default {
     try {
       if (role === "upload") return await proxyUploadRequest(req, url, c);
       if (role === "r2") return await serveR2Request(req, ctx, url, c);
+
+      if (path === "internal/csp-reports") {
+        return await handleCspReports(req, env);
+      }
 
       // ── Web upload UI / API index (GET|HEAD /) ──
       // Browsers navigating to "/" get the upload page; every machine-facing

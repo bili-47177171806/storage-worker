@@ -30,6 +30,9 @@ STS_ROLE_ARN = "acs:ram::<account-id>:role/<oss-multipart-role>"
 # DIRECT_UPLOAD_MAX_BYTES = "838860800"
 # MULTIPART_MAX_PART_BYTES = "838860800"
 # Optional: npx wrangler secret put UPLOAD_TOKEN_SECRET -c wrangler.local.toml
+# Optional private CSP archive: set the same CSP_REPORT_TOKEN secret on this
+# Worker and the calling Pages project (at least 32 random characters).
+# npx wrangler secret put CSP_REPORT_TOKEN -c wrangler.local.toml
 # If omitted, direct-upload completion tokens use OSS_AKS as the HMAC secret.
 # auto | put | post  (when OSS_AKS is set)
 OSS_PUT_MODE = "auto"
@@ -54,3 +57,8 @@ TERMS_URL = "https://example.com/terms"
 binding = "AUTH_DB"
 database_name = "sekai_pass_db"
 database_id = "00000000-0000-0000-0000-000000000000"
+
+# Private CSP report archive; do not enable a public URL for this bucket.
+# [[r2_buckets]]
+# binding = "CSP_REPORTS_BUCKET"
+# bucket_name = "your-private-csp-reports"
