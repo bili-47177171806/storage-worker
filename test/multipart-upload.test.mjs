@@ -295,7 +295,8 @@ describe('multipart direct upload', () => {
       if (options.method === 'POST') {
         return new Response('<CompleteMultipartUploadResult/>', { status: 200 });
       }
-      assert.equal(options.method, 'HEAD');
+      assert.equal(options.method, 'GET');
+      assert.equal(options.headers.get('Range'), 'bytes=0-0');
       return new Response(null, {
         status: 200,
         headers: {
@@ -339,7 +340,8 @@ describe('multipart direct upload', () => {
     let calls = 0;
     globalThis.fetch = async (_url, options = {}) => {
       calls++;
-      assert.equal(options.method, 'HEAD');
+      assert.equal(options.method, 'GET');
+      assert.equal(options.headers.get('Range'), 'bytes=0-0');
       return new Response(null, {
         status: 200,
         headers: {
@@ -390,5 +392,46 @@ describe('multipart direct upload', () => {
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+
+  for (const mergeStatus of [404, 409, 503]) {
+    test(`recovers a lost completion response when the next merge returns ${mergeStatus}`, async t => {
+      const { result, initRequest } = await createMultipartUpload();
+      const headers = new Headers(initRequest.options.headers);
+      headers.set('Content-Length', String(10 * MIB + 128));
+      const methods = [];
+      t.mock.method(globalThis, 'fetch', async (_url, options) => {
+        methods.push(options.method);
+        assert.equal(options.cache, 'no-store');
+        assert.ok(options.signal);
+        return options.method === 'POST'
+          ? new Response(null, { status: mergeStatus })
+          : new Response(null, { headers });
+      });
+      const response = await worker.fetch(request('/v2/upload/multipart/complete', {
+        token: result.multipart_token,
+        parts: [{ part_number: 1, etag: 'a'.repeat(32) }, { part_number: 2, etag: 'b'.repeat(32) }],
+      }), ENV, {});
+      assert.equal(response.status, 200);
+      assert.equal((await response.json()).uuid, result.uuid);
+      assert.match(response.headers.get('Server-Timing'), /oss_merge;dur=.*oss_verify;dur=/);
+      assert.deepEqual(methods, ['POST', 'GET']);
+    });
+  }
+
+  test('a temporary verification error never deletes a merged file', async t => {
+    const { result } = await createMultipartUpload();
+    const methods = [];
+    t.mock.method(globalThis, 'fetch', async (_url, options) => {
+      methods.push(options.method);
+      return new Response(null, { status: options.method === 'POST' ? 200 : 503 });
+    });
+    const response = await worker.fetch(request('/v2/upload/multipart/complete', {
+      token: result.multipart_token,
+      parts: [{ part_number: 1, etag: 'a'.repeat(32) }, { part_number: 2, etag: 'b'.repeat(32) }],
+    }), ENV, {});
+    assert.equal(response.status, 502);
+    assert.deepEqual(methods, ['POST', 'GET']);
+    assert.equal(response.headers.get('Cache-Control'), 'no-store');
   });
 });

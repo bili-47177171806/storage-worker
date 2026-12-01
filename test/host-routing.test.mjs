@@ -93,7 +93,7 @@ describe('hostname role separation', () => {
     };
     try {
       const response = await worker.fetch(
-        new Request(`https://r2.example.com/images/${uuid}`),
+        new Request(`https://r2.example.com/images/${uuid}?download=1`),
         ENV,
         {},
       );

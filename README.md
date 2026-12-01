@@ -6,7 +6,7 @@ No bucket names, private endpoints, or AccessKey material are hardcoded in `work
 
 ## Features
 
-- **Web upload page**: opening `storage.*` in a browser now serves a first-party upload UI — anonymous uploads up to 512 MiB, SEKAI Pass login for larger files (direct up to 800 MiB, multipart beyond), upload history kept in `localStorage`
+- **Web upload page**: opening `storage.*` in a browser serves a first-party upload UI — anonymous uploads up to 512 MiB, automatic multipart from 32 MiB when logged in, bounded retries, upload history kept in `localStorage`
 - **SEKAI v2 direct upload**: Worker signs, a dedicated upload gateway carries the file body to OSS, Worker confirms
 - **Multipart direct upload** for authenticated large-file clients
 - Exact-key gallery manifest upload through `POST /v2/upload/gallery/init`
@@ -32,8 +32,12 @@ Sizes at a glance:
 | State | Limit | Path |
 |---|---|---|
 | Anonymous | ≤ 512 MiB | direct upload |
-| Logged in (SEKAI Pass) | ≤ 800 MiB | direct upload |
-| Logged in (SEKAI Pass) | > 800 MiB | multipart (batch-signed PUT parts) |
+| Logged in (SEKAI Pass) | < 32 MiB | direct upload |
+| Logged in (SEKAI Pass) | ≥ 32 MiB | multipart (batch-signed PUT parts) |
+
+The API's single-upload ceiling remains 800 MiB. The web page retries temporary
+failures and shows upload and confirmation progress separately. Retries apply within
+the current page session, not across reloads.
 
 ### Enabling login (`SEKAI_OAUTH_CLIENT_ID`)
 
@@ -46,7 +50,8 @@ Sizes at a glance:
 3. Redeploy. Without the variable the page stays anonymous-only and shows
    “登录功能未配置” instead of a broken login button.
 
-No new secrets are introduced; > 512 MiB uploads keep using the existing `AUTH_DB` binding.
+No new secrets are introduced; authenticated multipart uploads and uploads > 512 MiB
+use the existing `AUTH_DB` binding.
 
 ## Quick start
 
@@ -73,6 +78,7 @@ Bind your public hostname(s) to this Worker in the Cloudflare dashboard.
 |---------|----------|----------|-------------|
 | `OSS_BUCKET` | yes | `[vars]` | Bucket name |
 | `OSS_ENDPOINT` | yes | `[vars]` | Regional endpoint host |
+| `OSS_CONTROL_ENDPOINT` | no | `[vars]` | Optional endpoint for storage control requests; defaults to `OSS_ENDPOINT` |
 | `OSS_AKID` | yes | **secret** | AccessKey **Id** |
 | `OSS_AKS` | recommended | **secret** | AccessKey **Secret** (local HMAC / PutObject) |
 | `OSS_PREFIX` | no | `[vars]` | Object key prefix (default `AttachFiles`) |
@@ -296,6 +302,20 @@ GET /v2/meta/{uuid}
 ```
 
 Object layout: `{PREFIX}/sekai/{uuid}` with required `x-oss-meta-sekai-*` object metadata. `storage.*` rejects object downloads and retired PUT routes; public media must use `PUBLIC_R2_HOST`.
+
+### Image previews and originals
+
+`GET /images/{uuid}` and `/stickers/{uuid}` return compressed WebP previews by default.
+Use `w=480|960|1600` to select a size and `format=webp|jpeg|png` to select a format.
+The default maximum dimension is 1600 pixels; small images are not enlarged.
+
+Use `?download=1` or `/files/{uuid}` for the original bytes. Upload history includes
+a “查看原图” action. Original downloads support resume; `download=1` takes precedence
+over preview options. The existing `preview=1` parameter remains supported.
+
+Some animated formats may produce a still preview; open the original to preserve
+every frame. Unsupported conversions fall back to the original image. Small or
+already compressed images are not guaranteed to become smaller.
 
 ## Content policy & abuse
 

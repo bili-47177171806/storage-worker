@@ -132,7 +132,8 @@ describe('direct upload complete', () => {
     const originalFetch = globalThis.fetch;
     let backgroundTask;
     globalThis.fetch = async (_url, options = {}) => {
-      assert.equal(options.method, 'HEAD');
+      assert.equal(options.method, 'GET');
+      assert.equal(options.headers.get('Range'), 'bytes=0-0');
       return new Response(null, {
         status: 200,
         headers: {
@@ -218,7 +219,11 @@ describe('default OSS object metadata layout', () => {
 
     globalThis.fetch = async (_url, options = {}) => {
       fetchCalls++;
-      assert.equal(options.method, 'HEAD');
+      assert.equal(options.method, 'GET');
+      assert.equal(options.headers.get('Range'), 'bytes=0-0');
+      assert.equal(options.headers.get('Accept-Encoding'), 'identity',
+        'compressed HEAD responses can omit Content-Length and falsely fail completion');
+      assert.equal(options.cache, 'no-store');
       return new Response(null, {
         status: 200,
         headers: {
@@ -251,7 +256,8 @@ describe('default OSS object metadata layout', () => {
     const uuid = '01234567-89ab-4def-8123-456789abcdef';
     const originalFetch = globalThis.fetch;
     globalThis.fetch = async (_url, options = {}) => {
-      assert.equal(options.method, 'HEAD');
+      assert.equal(options.method, 'GET');
+      assert.equal(options.headers.get('Range'), 'bytes=0-0');
       return new Response(null, {
         status: 200,
         headers: {
@@ -289,6 +295,41 @@ describe('default OSS object metadata layout', () => {
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+
+  for (const invalid of [false, true]) {
+    test(`one-byte verification ${invalid ? 'rejects invalid Content-Range' : 'uses the full size and metadata from one response'}`, async t => {
+      const initResponse = await worker.fetch(jsonRequest('/v2/upload/init', {
+        name: 'compressible.txt', type: 'text/plain', size: 68400, kind: 'file',
+      }), ENV, {});
+      const init = await initResponse.json();
+      const fields = init.upload.fields;
+      const calls = [];
+      t.mock.method(globalThis, 'fetch', async (url, options) => {
+        calls.push(String(url));
+        assert.equal(options.method, 'GET');
+        assert.equal(options.headers.get('Range'), 'bytes=0-0');
+        return new Response('a', { status: 206, headers: {
+          'Content-Length': '1', 'Content-Type': 'text/plain',
+          'Content-Range': invalid ? 'bytes 0-5/*' : 'bytes 0-0/68400',
+          ...Object.fromEntries(Object.entries(fields).filter(([key]) => key.startsWith('x-oss-meta-'))),
+        } });
+      });
+      const response = await worker.fetch(jsonRequest('/v2/upload/complete', { token: init.complete_token }), ENV, {});
+      assert.equal(response.status, invalid ? 502 : 200);
+      assert.equal(calls.length, 1);
+      if (!invalid) assert.equal((await response.json()).size_bytes, 68400);
+    });
+  }
+
+  test('completion can use the configured OSS control endpoint without changing the upload URL', async t => {
+    const env = { ...ENV, OSS_CONTROL_ENDPOINT: 'oss-accelerate.aliyuncs.com' };
+    const init = await (await worker.fetch(jsonRequest('/v2/upload/init', { name: 'data.bin', size: 12 }), env, {})).json();
+    assert.equal(init.upload.url, 'https://upload.example.com/');
+    let fetched;
+    t.mock.method(globalThis, 'fetch', async url => { fetched = String(url); return new Response(null, { status: 404 }); });
+    await worker.fetch(jsonRequest('/v2/upload/complete', { token: init.complete_token }), env, {});
+    assert.ok(fetched.startsWith('https://bucket.oss-accelerate.aliyuncs.com/'));
   });
 
   test('retired PUT /v2/upload is rejected without contacting OSS', async () => {

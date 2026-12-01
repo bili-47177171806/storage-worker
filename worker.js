@@ -47,6 +47,7 @@ const MULTIPART_RECOMMENDED_CONCURRENCY = 2;
 const MULTIPART_SIGN_BATCH_MAX = 20;
 const MULTIPART_PART_URL_TTL_SECONDS = 15 * 60;
 const STS_DEFAULT_DURATION_SECONDS = 3600;
+const OSS_CONTROL_TIMEOUT_MS = 15000;
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, HEAD, POST, PUT, OPTIONS",
@@ -68,7 +69,7 @@ const PASS_HEADERS = [
 const R2_CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
-  "Access-Control-Allow-Headers": "Range, If-None-Match, If-Modified-Since",
+  "Access-Control-Allow-Headers": "Range, If-Range, If-None-Match, If-Modified-Since",
   "Access-Control-Expose-Headers": PASS_HEADERS.join(", "),
   "Access-Control-Max-Age": "86400",
 };
@@ -118,6 +119,10 @@ function cfg(env) {
   const BACKEND = String(e.SIGN_BACKEND || "").trim().replace(/\/$/, "");
   const PREFIX = String(e.OSS_PREFIX || "AttachFiles").trim() || "AttachFiles";
   const OSS_HOST = BUCKET && ENDPOINT ? `https://${BUCKET}.${ENDPOINT}` : "";
+  // Can use an OSS acceleration endpoint after acceleration is enabled on
+  // the bucket, independently of public upload/download gateway routing.
+  const controlEndpoint = String(e.OSS_CONTROL_ENDPOINT || ENDPOINT).trim();
+  const OSS_CONTROL_HOST = BUCKET && controlEndpoint ? `https://${BUCKET}.${controlEndpoint}` : "";
   const rawUpload = String(e.OSS_UPLOAD_HOST || e.OSS_UPLOAD_ENDPOINT || "").trim();
   const UPLOAD_HOST = rawUpload.replace(/\/$/, "") || OSS_HOST;
   const PUBLIC_UPLOAD_HOST = String(e.PUBLIC_UPLOAD_HOST || "").trim().replace(/\/$/, "");
@@ -143,6 +148,7 @@ function cfg(env) {
     BACKEND,
     PREFIX,
     OSS_HOST,
+    OSS_CONTROL_HOST,
     UPLOAD_HOST,
     PUBLIC_UPLOAD_HOST,
     UPLOAD_TOKEN_SECRET,
@@ -316,6 +322,17 @@ async function serveR2Request(req, ctx, url, c) {
  *  Entry
  * ═══════════════════════════════════════════════════════ */
 export default {
+  async fetch(req, env, ctx) {
+    const response = await storageWorker.fetch(req, env, ctx);
+    // Workers Cache keys omit the hostname. Keep API/upload/media roles isolated
+    // even when their URLs have the same path, and preserve other variants.
+    const result = new Response(response.body, response);
+    result.headers.append("Vary", "Host");
+    return result;
+  },
+};
+
+const storageWorker = {
   async fetch(req, env, ctx) {
     const c = cfg(env);
     const url = new URL(req.url);
@@ -1152,7 +1169,7 @@ body { display: flex; flex-direction: column; min-height: 100vh; }
   text-align: left; padding: var(--sekai-space-sm) 0;
   border-bottom: 1px solid rgb(var(--sekai-line) / var(--sekai-line-a)); }
 .upload-limits-table tr:last-child td { border-bottom: none; }
-.upload-history-item { align-items: center; gap: var(--sekai-space-md); }
+.upload-history-item { align-items: center; gap: var(--sekai-space-md); flex-wrap: wrap; }
 .upload-history-name { overflow-wrap: anywhere; }
 .upload-progress-row { margin-top: var(--sekai-space-md); }
 .upload-actions { display: flex; gap: var(--sekai-space-md); flex-wrap: wrap;
@@ -1202,7 +1219,7 @@ body { display: flex; flex-direction: column; min-height: 100vh; }
         <tr><th scope="row">SEKAI Pass 已登录</th><td id="limit-auth-cell"></td></tr>
       </tbody>
     </table>
-    <p class="sekai-card__desc">直接上传最大 <span data-limit="direct-max"></span>。更大的文件需登录并通过分片上传。</p>
+    <p class="sekai-card__desc">直接上传最大 <span data-limit="direct-max"></span>。登录后，32 MiB 起自动分片；连接中断时会自动重试。</p>
   </section>
 
   <section class="sekai-well" id="history-section">
@@ -1320,7 +1337,7 @@ const els = {
 /* ---------- static limits table (server-tuned numbers only) ---------- */
 els.limitAnonCell.textContent = "最大 " + formatBytes(CONFIG.anonMax) + ",无需登录";
 els.limitAuthCell.textContent = "直接上传最大 " + formatBytes(CONFIG.directMax) +
-  ";更大的文件走分片上传(自动)";
+  ";32 MiB 起自动分片上传";
 document.querySelector('[data-limit="direct-max"]').textContent = formatBytes(CONFIG.directMax);
 
 /* ---------- feedback ---------- */
@@ -1396,25 +1413,72 @@ async function explainFailure(status, bodyText, file) {
   showAlert("error", prefix + "上传失败(HTTP " + status + ")" + (detail ? ":" + detail : ""));
 }
 
-/* ---------- JSON POST helper (init / complete) ---------- */
-async function jsonPost(path, body, token) {
+/* ---------- bounded retries for operations that can safely be repeated ---------- */
+const RETRY_ATTEMPTS = 3;
+const JSON_TIMEOUT_MS = 60000; // OSS merge and one-byte verification each have a 15 s bound
+const UPLOAD_IDLE_TIMEOUT_MS = 120000;
+const MULTIPART_THRESHOLD_BYTES = 32 * 1024 * 1024;
+
+function isRetryable(err) {
+  return !!(err && err.retryable !== false &&
+    (err.retryable || [408, 429, 500, 502, 503, 504, 520, 522, 524].includes(err.status)));
+}
+
+async function retryRequest(operation, onRetry) {
+  for (let attempt = 0; ; attempt++) {
+    try { return await operation(attempt); } catch (err) {
+      if (!isRetryable(err) || attempt >= RETRY_ATTEMPTS - 1) throw err;
+      if (onRetry) onRetry();
+      const delay = Math.max(Number(err.retryAfterMs) || 0, 800 * (2 ** attempt) + Math.random() * 400);
+      await new Promise((resolve) => setTimeout(resolve, Math.min(delay, 30000)));
+    }
+  }
+}
+
+function networkFailure(message) {
+  const err = new Error(message);
+  err.retryable = true;
+  return err;
+}
+
+function retryAfterMs(value) {
+  if (!value) return 0;
+  const seconds = Number(value);
+  return Math.max(0, Number.isFinite(seconds) ? seconds * 1000 : Date.parse(value) - Date.now()) || 0;
+}
+
+/* ---------- JSON POST helper (init is deliberately never retried) ---------- */
+async function jsonPost(path, body, token, onRetry) {
+  const operation = () => jsonPostOnce(path, body, token);
+  return /\/(?:complete|parts|credentials)$/.test(path)
+    ? retryRequest(operation, onRetry)
+    : operation();
+}
+
+async function jsonPostOnce(path, body, token) {
   const headers = { "Content-Type": "application/json" };
   if (token) headers.Authorization = "Bearer " + token;
-  let res;
+  let res, text;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), JSON_TIMEOUT_MS);
   try {
     res = await fetch(CONFIG.origin + path, {
       method: "POST",
       headers,
       body: JSON.stringify(body),
+      signal: controller.signal,
     });
+    text = await res.text();
   } catch {
-    throw new Error("网络错误,请检查连接后重试");
+    throw networkFailure("网络暂时不稳定，请检查连接后重试");
+  } finally {
+    clearTimeout(timeout);
   }
-  const text = await res.text();
   if (!res.ok) {
     const err = new Error("HTTP " + res.status);
     err.status = res.status;
     err.bodyText = text;
+    err.retryAfterMs = retryAfterMs(res.headers.get("Retry-After"));
     throw err;
   }
   let data;
@@ -1461,17 +1525,45 @@ async function uploadDirectV2(file, onPhase) {
   }
   form.append("file", file, file.name); // OSS PostObject: file must come last
 
-  await xhrSend({
-    method: (init.upload && init.upload.method) || "POST",
-    url: init.upload && init.upload.url,
-    body: form,
-    timeout: XHR_TIMEOUT_MS,
-    onProgress: (pct) => onPhase("transfer", pct),
-  });
+  let result;
+  await retryRequest(async () => {
+    try {
+      await xhrSend({
+        method: (init.upload && init.upload.method) || "POST",
+        url: init.upload && init.upload.url,
+        body: form,
+        timeout: XHR_TIMEOUT_MS,
+        onProgress: (pct) => onPhase("transfer", pct),
+        onUploaded: () => onPhase("gateway", 100),
+      });
+    } catch (err) {
+      if (!isRetryable(err) && err.status !== 409) throw err;
+      // The upload response may have been lost after OSS saved the file.
+      // Verify before sending the same bytes again. The token authorizes this
+      // request; an OAuth refresh is not needed for completion.
+      onPhase("confirm", 100);
+      try {
+        result = await jsonPost("/v2/upload/complete", { token: init.complete_token }, null,
+          () => onPhase("retry", 100));
+        return;
+      } catch (verifyError) {
+        if (verifyError.status !== 409) {
+          // If verification itself is unavailable, do not resend the file.
+          verifyError.retryable = false;
+          throw verifyError;
+        }
+        // Only an absent object permits retransmission; a mismatch needs help.
+        if (!String(verifyError.bodyText).includes("Upload is not present")) throw verifyError;
+      }
+      throw err;
+    }
+  }, () => onPhase("retry", 0));
 
-  onPhase("confirm", 100);
-  const result = await jsonPost("/v2/upload/complete", { token: init.complete_token },
-    auth ? await auth.getAccessToken() : null);
+  if (!result) {
+    onPhase("confirm", 100);
+    result = await jsonPost("/v2/upload/complete", { token: init.complete_token }, null,
+      () => onPhase("retry", 100));
+  }
 
   // History fields mirror the complete response's real fields.
   return {
@@ -1486,12 +1578,25 @@ async function uploadDirectV2(file, onPhase) {
 }
 
 /** Minimal XHR wrapper: resolves on 2xx, rejects with .status otherwise. */
-function xhrSend({ method, url, body, timeout, onProgress }) {
+function xhrSend({ method, url, body, timeout, onProgress, onUploaded }) {
   return new Promise((resolve, reject) => {
     if (!url) { reject(new Error("上传网关地址缺失")); return; }
     const xhr = new XMLHttpRequest();
     xhr.open(method, url, true);
     xhr.timeout = timeout;
+    let idleTimer;
+    let stalled = false;
+    const touch = () => {
+      clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => { stalled = true; xhr.abort(); }, UPLOAD_IDLE_TIMEOUT_MS);
+    };
+    const finish = (err) => {
+      clearTimeout(idleTimer);
+      if (err) reject(err); else resolve(xhr);
+    };
+    xhr.upload.addEventListener("progress", touch);
+    xhr.upload.addEventListener("load", () => { touch(); if (onUploaded) onUploaded(); });
+    xhr.addEventListener("progress", touch);
     if (onProgress) {
       xhr.upload.addEventListener("progress", (e) => {
         if (e.lengthComputable && e.total > 0) {
@@ -1500,16 +1605,19 @@ function xhrSend({ method, url, body, timeout, onProgress }) {
       });
     }
     xhr.addEventListener("load", () => {
-      if (xhr.status >= 200 && xhr.status < 300) { resolve(xhr); return; }
+      if (xhr.status >= 200 && xhr.status < 300) { finish(); return; }
       const err = new Error("HTTP " + xhr.status);
       err.status = xhr.status;
       err.bodyText = xhr.responseText || "";
-      reject(err);
+      err.retryAfterMs = retryAfterMs(xhr.getResponseHeader("Retry-After"));
+      finish(err);
     });
-    xhr.addEventListener("error", () => reject(new Error("网络错误,请检查连接后重试")));
-    xhr.addEventListener("abort", () => reject(new Error("上传已取消")));
-    xhr.addEventListener("timeout", () => reject(new Error("上传超时,请重试或换更小的文件")));
-    xhr.send(body);
+    xhr.addEventListener("error", () => finish(networkFailure("网络暂时不稳定，请检查连接后重试")));
+    xhr.addEventListener("abort", () => finish(stalled
+      ? networkFailure("上传连接长时间没有响应") : new Error("上传已取消")));
+    xhr.addEventListener("timeout", () => finish(networkFailure("上传超时，请检查连接后重试")));
+    touch();
+    try { xhr.send(body); } catch (err) { finish(err); }
   });
 }
 
@@ -1526,59 +1634,44 @@ const MULTIPART_MAX_CONCURRENCY = 4;
 async function runLimited(items, limit, iteratee) {
   const results = new Array(items.length);
   let next = 0;
+  let failure;
   const workers = Array.from(
     { length: Math.max(1, Math.min(limit, items.length)) },
     async () => {
-      while (next < items.length) {
+      while (!failure && next < items.length) {
         const index = next;
         next += 1;
-        results[index] = await iteratee(items[index], index);
+        try { results[index] = await iteratee(items[index], index); }
+        catch (err) { failure ||= err; }
       }
     },
   );
   await Promise.all(workers);
+  if (failure) throw failure;
   return results;
 }
 
 /** PUT one part to its presigned URL; resolves {part_number, etag}. */
-function putPart(part, blob, onPartLoaded) {
-  return new Promise((resolve, reject) => {
-    const upload = part && part.upload;
-    if (!upload || !upload.url) { reject(new Error("分片上传地址缺失")); return; }
-    const xhr = new XMLHttpRequest();
-    xhr.open(upload.method || "PUT", upload.url, true);
-    xhr.timeout = XHR_TIMEOUT_MS;
-    xhr.upload.addEventListener("progress", (e) => {
-      if (e.lengthComputable && e.total > 0) {
-        onPartLoaded(Math.min(e.loaded, e.total));
-      }
-    });
-    xhr.upload.addEventListener("load", () => onPartLoaded(blob.size));
-    xhr.addEventListener("load", () => {
-      if (xhr.status >= 200 && xhr.status < 300) {
-        // The gateway must expose ETag (UPLOAD_CORS_HEADERS) or merge is impossible.
-        const etag = xhr.getResponseHeader("ETag");
-        if (!etag) { reject(new Error("存储网关未返回分片 ETag,无法合并分片")); return; }
-        resolve({ part_number: Number(part.part_number), etag });
-        return;
-      }
-      const err = new Error("HTTP " + xhr.status);
-      err.status = xhr.status;
-      err.bodyText = xhr.responseText || "";
-      reject(err);
-    });
-    xhr.addEventListener("error", () => reject(new Error("网络错误,请检查连接后重试")));
-    xhr.addEventListener("abort", () => reject(new Error("上传已取消")));
-    xhr.addEventListener("timeout", () => reject(new Error("上传超时,请重试或换更小的文件")));
-    xhr.send(blob);
+async function putPart(part, blob, onPartLoaded) {
+  const upload = part && part.upload;
+  if (!upload || !upload.url) throw new Error("分片上传地址缺失");
+  const xhr = await xhrSend({
+    method: upload.method || "PUT", url: upload.url, body: blob,
+    timeout: XHR_TIMEOUT_MS,
+    onProgress: (pct) => onPartLoaded(Math.floor(blob.size * pct / 100)),
+    onUploaded: () => onPartLoaded(blob.size),
   });
+  const etag = xhr.getResponseHeader("ETag");
+  if (!etag) throw new Error("存储网关未返回分片 ETag,无法合并分片");
+  return { part_number: Number(part.part_number), etag };
 }
 
 /**
  * SEKAI v2 multipart handshake for one File (login required):
  * init → per-batch presigned PUTs (Σ real part bytes / total, capped at 99
  * while complete is pending) → complete. Aborts server-side parts
- * fire-and-forget on any failure so orphaned parts don't linger.
+ * clean up parts after transfer failures, once all active PUTs have settled.
+ * Do not abort an uncertain merge: the object may already be complete.
  *
  * Resolves with the metadata written to localStorage history.
  */
@@ -1615,6 +1708,7 @@ async function uploadMultipartV2(file, onPhase, token) {
     onPhase("transfer", Math.min(99, Math.floor((loaded / file.size) * 100)));
   };
 
+  let completing = false;
   try {
     const completedParts = [];
     for (let start = 1; start <= partCount; start += MULTIPART_SIGN_BATCH) {
@@ -1623,23 +1717,42 @@ async function uploadMultipartV2(file, onPhase, token) {
         partNumbers.push(n);
       }
       const signed = await jsonPost("/v2/upload/multipart/parts",
-        { token: multipartToken, part_numbers: partNumbers }, token);
+        { token: multipartToken, part_numbers: partNumbers }, null, () => onPhase("retry", 0));
       const batchParts = (signed && signed.parts) || [];
+      if (batchParts.length !== partNumbers.length || batchParts.some((part, i) =>
+          Number(part.part_number) !== partNumbers[i])) throw new Error("服务端返回了无效的分片列表");
       const uploaded = await runLimited(batchParts, concurrency, async (part) => {
         const partNumber = Number(part.part_number);
         const begin = (partNumber - 1) * partSize;
         const blob = file.slice(begin, Math.min(file.size, begin + partSize));
-        return putPart(part, blob, (loaded) => {
-          loadedByPart.set(partNumber, Math.min(loaded, blob.size));
+        return retryRequest(async (attempt) => {
+          if (attempt > 0) {
+            const refreshed = await jsonPost("/v2/upload/multipart/parts",
+              { token: multipartToken, part_numbers: [partNumber] });
+            part = refreshed.parts && refreshed.parts[0];
+            if (Number(part && part.part_number) !== partNumber) throw new Error("服务端返回了无效的分片列表");
+          }
+          loadedByPart.set(partNumber, 0);
           emitProgress();
-        });
+          try {
+            return await putPart(part, blob, (loaded) => {
+              loadedByPart.set(partNumber, Math.min(loaded, blob.size));
+              emitProgress();
+            });
+          } catch (err) {
+            // A queued presigned URL may expire on a slow connection.
+            if (err.status === 403) err.retryable = true;
+            throw err;
+          }
+        }, () => onPhase("retry", 0));
       });
       completedParts.push(...uploaded);
     }
 
     onPhase("merge", 100);
+    completing = true;
     const result = await jsonPost("/v2/upload/multipart/complete",
-      { token: multipartToken, parts: completedParts }, token);
+      { token: multipartToken, parts: completedParts }, null, () => onPhase("retry", 100));
 
     // History fields mirror multipartResult's real fields (same shape as direct).
     return {
@@ -1653,19 +1766,22 @@ async function uploadMultipartV2(file, onPhase, token) {
     };
   } catch (err) {
     // Fire-and-forget: a failed abort must not mask the original error.
-    jsonPost("/v2/upload/multipart/abort", { token: multipartToken }, token).catch(() => {});
+    if (!completing) {
+      jsonPost("/v2/upload/multipart/abort", { token: multipartToken }).catch(() => {});
+    }
     throw err;
   }
 }
 
 /**
  * Route one File through the right SEKAI v2 engine:
- * ≤directMax → single-shot direct upload; larger → multipart (login only).
+ * Logged-in files >=32 MiB use multipart; smaller/anonymous files use direct.
  * Anonymous files above anonMax are refused before any request
  * (aligned with the server's authorizeUploadSize / MULTIPART_REQUIRE_AUTH).
  */
 async function uploadFileV2(file, onPhase) {
-  if (file.size > CONFIG.directMax) {
+  if (file.size > CONFIG.directMax ||
+      (file.size >= MULTIPART_THRESHOLD_BYTES && auth && auth.isAuthenticated())) {
     if (!(auth && auth.isAuthenticated())) {
       const err = new Error(
         "超过直接上传上限(" + formatBytes(CONFIG.directMax) +
@@ -1710,6 +1826,12 @@ async function processFiles(files) {
           // Real state: bytes are at the gateway, server verification pending.
           setProgress(100, seq + file.name + " · 服务端确认中…", "confirm");
           els.queueState.textContent = "确认中";
+        } else if (phase === "gateway") {
+          setProgress(100, seq + file.name + " · 等待存储接收完成…", "confirm");
+          els.queueState.textContent = "存储接收中";
+        } else if (phase === "retry") {
+          els.progressLabel.textContent = seq + file.name + " · 连接不稳定，正在自动重试…";
+          els.queueState.textContent = "重试中";
         }
       });
       const done = readHistory();
@@ -1723,7 +1845,7 @@ async function processFiles(files) {
       setQueueState("失败", "error");
       if (err && err.status) {
         await explainFailure(err.status, err.bodyText || "", file);
-      } else if (!els.feedbackSlot.firstChild) {
+      } else {
         showAlert("error", seq + file.name + ":" + (err && err.message ? err.message : "上传失败"));
       }
     }
@@ -1786,6 +1908,7 @@ function renderHistory() {
 
     const actions = document.createElement("div");
     actions.style.display = "flex";
+    actions.style.flexWrap = "wrap";
     actions.style.gap = "var(--sekai-space-sm)";
     const copyBtn = document.createElement("button");
     copyBtn.type = "button";
@@ -1808,7 +1931,17 @@ function renderHistory() {
       writeHistory(readHistory().filter((e) => e.uuid !== entry.uuid));
       renderHistory();
     });
-    actions.append(copyBtn, removeBtn);
+    actions.append(copyBtn);
+    if (entry.kind === "image" || entry.kind === "sticker" || String(entry.type || "").startsWith("image/")) {
+      const original = document.createElement("a");
+      original.className = "sekai-btn sekai-btn--secondary sekai-btn--sm";
+      original.textContent = "查看原图";
+      original.href = CONFIG.r2Host + "/images/" + encodeURIComponent(String(entry.uuid)) + "?download=1";
+      original.target = "_blank";
+      original.rel = "noopener noreferrer";
+      actions.append(original);
+    }
+    actions.append(removeBtn);
 
     row.append(info, actions);
     els.historyList.appendChild(row);
@@ -2118,18 +2251,39 @@ async function signDirectUploadPolicy(
   return { policy, signature, expiresAt };
 }
 
-async function headObjectSigned(c, ossKey) {
-  const date = new Date().toUTCString();
-  const resource = `/${c.BUCKET}/${ossKey}`;
-  const signature = await hmacSha1Base64(c.AKS, `HEAD\n\n\n${date}\n${resource}`);
-  const path = ossKey.split("/").map((part) => encodeURIComponent(part)).join("/");
-  return fetch(`${c.OSS_HOST}/${path}`, {
-    method: "HEAD",
-    headers: {
-      Date: date,
-      Authorization: `OSS ${c.AKID}:${signature}`,
-    },
+async function readObjectHeadersSigned(c, ossKey) {
+  // Intermediaries can remove both Content-Length and ETag from a compressed
+  // HEAD. A one-byte GET gives the real size via Content-Range and the object
+  // metadata in the SAME response, without a second round trip or full download.
+  const response = await signedOssRequest(c, ossKey, {
+    method: "GET", headers: { Range: "bytes=0-0", "Accept-Encoding": "identity" },
   });
+  await drain(response);
+  if (!response.ok) return response;
+  const range = /^bytes 0-0\/(\d+)$/.exec(response.headers.get("Content-Range") || "");
+  const size = response.status === 206 ? range?.[1] : response.headers.get("Content-Length");
+  const encoding = response.headers.get("Content-Encoding");
+  if (!validObjectLength(size) || (encoding && encoding.toLowerCase() !== "identity")) {
+    return new Response(null, { status: 503 });
+  }
+  const headers = new Headers(response.headers);
+  headers.set("Content-Length", size);
+  headers.delete("Content-Range");
+  return new Response(null, { status: 200, headers });
+}
+
+function validObjectLength(value) {
+  return value != null && /^\d+$/.test(value) && Number.isSafeInteger(Number(value));
+}
+
+// Bound control requests, including response bodies. File transfers use a
+// separate streaming path and must never inherit this short timeout.
+async function fetchOssControl(url, options) {
+  try {
+    return await fetch(url, { ...options, signal: AbortSignal.timeout(OSS_CONTROL_TIMEOUT_MS) });
+  } catch {
+    return new Response(null, { status: 503 });
+  }
 }
 
 function encodeOssKey(ossKey) {
@@ -2161,9 +2315,10 @@ async function signedOssRequest(c, ossKey, options = {}) {
   const signature = await hmacSha1Base64(c.AKS, stringToSign);
   headers.set("Authorization", `OSS ${c.AKID}:${signature}`);
   const suffix = subresource ? `?${subresource}` : "";
-  return fetch(`${c.OSS_HOST}/${encodeOssKey(ossKey)}${suffix}`, {
+  return fetchOssControl(`${c.OSS_CONTROL_HOST}/${encodeOssKey(ossKey)}${suffix}`, {
     method,
     headers,
+    cache: "no-store",
     ...(options.body === undefined ? {} : { body: options.body }),
   });
 }
@@ -2386,7 +2541,8 @@ async function completeSekaiV2Upload(req, c, ctx) {
     return fail(400, "Invalid upload token");
   }
 
-  const head = await headObjectSigned(c, payload.ossKey);
+  const verifyStarted = performance.now();
+  const head = await readObjectHeadersSigned(c, payload.ossKey);
   if (head.status === 404) {
     await drain(head);
     return fail(409, "Upload is not present in object storage");
@@ -2437,7 +2593,11 @@ async function completeSekaiV2Upload(req, c, ctx) {
     url: sekaiPublicPath(payload.kind, payload.uuid),
     ...(payload.w ? { w: payload.w } : {}),
     ...(payload.h ? { h: payload.h } : {}),
-  }, { "Cache-Control": "no-store" });
+  }, {
+    "Cache-Control": "no-store",
+    "Server-Timing": `oss_verify;dur=${(performance.now() - verifyStarted).toFixed(1)}`,
+    "Access-Control-Expose-Headers": "Server-Timing",
+  });
 }
 
 function multipartLimits(c) {
@@ -2789,10 +2949,12 @@ function normalizeMultipartParts(inputParts, expectedCount) {
 }
 
 async function verifyCompletedMultipartObject(c, payload) {
-  const head = await headObjectSigned(c, payload.ossKey);
+  const head = await readObjectHeadersSigned(c, payload.ossKey);
   if (!head.ok) {
     await drain(head);
-    return false;
+    // A temporary verification failure is not evidence of a corrupt object.
+    // In particular, never delete a successfully merged file on an OSS 5xx.
+    return head.status === 404 ? false : null;
   }
   const storedSize = Number(head.headers.get("Content-Length"));
   const storedType = head.headers.get("Content-Type") || "";
@@ -2818,7 +2980,9 @@ async function completeSekaiV2MultipartUpload(req, c) {
     return fail(400, "Invalid or expired multipart token");
   }
   if (input.completed === true) {
-    if (!(await verifyCompletedMultipartObject(c, payload))) {
+    const verified = await verifyCompletedMultipartObject(c, payload);
+    if (verified === null) return fail(502, "Could not verify uploaded object; retry completion");
+    if (!verified) {
       return fail(409, "Completed object does not match the upload declaration");
     }
     return multipartResult(payload);
@@ -2833,6 +2997,7 @@ async function completeSekaiV2MultipartUpload(req, c) {
       `<Part><PartNumber>${part.partNumber}</PartNumber><ETag>${part.etag}</ETag></Part>`
     ).join("") +
     "</CompleteMultipartUpload>";
+  const mergeStarted = performance.now();
   const complete = await signedOssRequest(c, payload.ossKey, {
     method: "POST",
     subresource: `uploadId=${payload.uploadId}`,
@@ -2840,15 +3005,21 @@ async function completeSekaiV2MultipartUpload(req, c) {
     body: completeBody,
   });
   await drain(complete);
-  if (!complete.ok) {
-    return fail(complete.status === 404 ? 409 : 502, "Could not complete multipart upload");
-  }
-  if (!(await verifyCompletedMultipartObject(c, payload))) {
-    const cleanup = await signedOssRequest(c, payload.ossKey, { method: "DELETE" });
-    await drain(cleanup);
+  const mergeMs = performance.now() - mergeStarted;
+  const verifyStarted = performance.now();
+  // Retrying Complete after a lost response may return NoSuchUpload even
+  // though the object already exists. Verify it before reporting failure.
+  const verified = await verifyCompletedMultipartObject(c, payload);
+  if (verified === null) return fail(502, "Could not verify uploaded object; retry completion");
+  if (!verified) {
+    if (!complete.ok) return fail(502, "Could not complete multipart upload; retry completion");
     return fail(409, "Completed object does not match the upload declaration");
   }
-  return multipartResult(payload);
+  const response = multipartResult(payload);
+  response.headers.set("Server-Timing",
+    `oss_merge;dur=${mergeMs.toFixed(1)}, oss_verify;dur=${(performance.now() - verifyStarted).toFixed(1)}`);
+  response.headers.set("Access-Control-Expose-Headers", "Server-Timing");
+  return response;
 }
 
 async function abortSekaiV2MultipartUpload(req, c) {
@@ -2977,8 +3148,10 @@ async function loadSekaiMeta(c, uuid) {
   if (!UUID_RE.test(uuid)) return null;
   const objectKey = `${c.PREFIX}/sekai/${uuid}`;
   const objectHead = c.AKS
-    ? await headObjectSigned(c, objectKey)
-    : await fetch(`${c.OSS_HOST}/${encodeOssKey(objectKey)}`, { method: "HEAD" });
+    ? await readObjectHeadersSigned(c, objectKey)
+    : await fetchOssControl(`${c.OSS_HOST}/${encodeOssKey(objectKey)}`, {
+      method: "HEAD", headers: { "Accept-Encoding": "identity" }, cache: "no-store",
+    });
   if (!objectHead.ok) {
     await drain(objectHead);
     return null;
@@ -3019,7 +3192,7 @@ async function getSekaiMeta(req, c, uuid) {
   if (req.method === "HEAD") {
     return new Response(null, {
       status: 200,
-      headers: { ...CORS_HEADERS, "Content-Type": "application/json" },
+      headers: { ...CORS_HEADERS, "Content-Type": "application/json", "Cache-Control": "no-store" },
     });
   }
   // Public clients do not need internal object keys.
@@ -3610,18 +3783,81 @@ async function uploadObject(c, opts) {
  * ═══════════════════════════════════════════════════════ */
 async function get(req, ctx, url, c, ossKey) {
   const method = req.method;
-  const isRange = req.headers.has("Range");
   const path = url.pathname.slice(1);
   const safe = !!getSafeId(path);
-
-  const fwd = pick(req.headers, ["Range", "If-None-Match", "If-Modified-Since"]);
-  const r = await fetch(`${c.OSS_HOST}/${ossKey}`, {
-    method: method === "HEAD" ? "HEAD" : "GET",
+  const imagePath = /^(images|stickers)\//.test(path);
+  const original = url.searchParams.get("download") === "1";
+  const preview = !original && (imagePath || url.searchParams.get("preview") === "1");
+  let previewWidth = "1600";
+  let previewFormat = "webp";
+  const target = new URL(`${c.OSS_HOST}/${encodeOssKey(ossKey)}`);
+  if (preview) {
+    if (!imagePath) return fail(400, "Preview is only available for images");
+    const width = url.searchParams.get("w") || "1600";
+    if (!["480", "960", "1600"].includes(width)) return fail(400, "Preview width must be 480, 960 or 1600");
+    previewWidth = width;
+    const format = url.searchParams.get("format");
+    if (format && !["jpg", "jpeg", "webp", "png"].includes(format)) return fail(400, "Preview format must be jpeg, webp or png");
+    if (format) previewFormat = format === "jpg" ? "jpeg" : format;
+    // Bound transformations and give each size/format a separate origin cache URL.
+    setPreviewProcess(target, previewWidth, previewFormat);
+  }
+  const fwd = pick(req.headers, ["Range", "If-Range", "If-None-Match", "If-Modified-Since"]);
+  if (imagePath && !original) {
+    // OSS processing reuses the source ETag; validate the transformed
+    // representation locally, never against the original object's validator.
+    fwd.delete("If-None-Match");
+    fwd.delete("If-Modified-Since");
+  }
+  // Keep byte offsets, Content-Length and the streamed representation aligned.
+  fwd.set("Accept-Encoding", "identity");
+  // OSS otherwise may ignore an unsatisfiable range and return the whole object.
+  if (fwd.has("Range")) fwd.set("x-oss-range-behavior", "standard");
+  const started = performance.now();
+  let options = {
+    // OSS HeadObject ignores x-oss-process. Read transformed GET headers even
+    // for HEAD, then cancel the body before returning the preview metadata.
+    method: method === "HEAD" && !preview ? "HEAD" : "GET",
     headers: fwd,
-  });
-  if (r.status >= 400) {
+    // Never relay an origin redirect or its XML error document to a client.
+    redirect: "manual",
+    // A Range must reach OSS unchanged, including for objects larger than
+    // Cloudflare's cache limit.
+    ...(safe || fwd.has("Range") ? { cache: "no-store" } : {
+      cf: { cacheEverything: true, cacheTtlByStatus: { "200-299": 86400, "300-599": -1 } },
+    }),
+  };
+  if (preview) options = previewReadOptions(options);
+  let r = await fetchMediaHeaders(target.href, options);
+  if (preview && r.status === 400) {
+    // Some OSS decoders (notably animated WebP) are unavailable on existing
+    // buckets. Fall back to the public original URL without exposing OSS XML.
     await drain(r);
-    return fail(r.status === 404 ? 404 : 502);
+    const fallback = new URL(url.origin + url.pathname);
+    fallback.searchParams.set("download", "1");
+    return new Response(null, { status: 302, headers: {
+      Location: fallback.href, "Cache-Control": "no-store", "Access-Control-Allow-Origin": "*",
+    } });
+  }
+  if (!preview && r.status === 206 && fwd.has("If-Range") &&
+      !matchesIfRange(fwd.get("If-Range"), r.headers)) {
+    // Some OSS paths ignore If-Range. Never join a client's old bytes with a
+    // different representation; retry as a full read before returning any bytes.
+    await drain(r);
+    const headers = new Headers(options.headers);
+    headers.delete("Range");
+    headers.delete("If-Range");
+    headers.delete("x-oss-range-behavior");
+    r = await fetchMediaHeaders(target.href, { ...options, headers });
+  }
+  if (r.status !== 304 && !r.ok) {
+    await drain(r);
+    const error = fail([404, 416].includes(r.status) ? r.status : 502);
+    if (r.status === 416 && r.headers.has("Content-Range")) {
+      error.headers.set("Content-Range", r.headers.get("Content-Range"));
+      error.headers.set("Access-Control-Expose-Headers", "Content-Range");
+    }
+    return error;
   }
 
   const h = new Headers();
@@ -3631,14 +3867,93 @@ async function get(req, ctx, url, c, ossKey) {
   );
   h.set("X-Content-Type-Options", "nosniff");
   h.set("Access-Control-Allow-Origin", "*");
-  h.set("Access-Control-Expose-Headers", PASS_HEADERS.join(", "));
+  h.set("Access-Control-Expose-Headers", [...PASS_HEADERS, "Server-Timing"].join(", "));
+  h.set("Server-Timing", `oss_read;dur=${(performance.now() - started).toFixed(1)}`);
   for (const k of PASS_HEADERS) {
     const v = r.headers.get(k);
     if (v) h.set(k, v);
   }
+  if (imagePath && original) h.set("Content-Disposition", (h.get("Content-Disposition") || "inline").replace(/^attachment/i, "inline"));
+  if (preview && r.status !== 304) {
+    // Do not label an unconverted original as a browser-safe preview.
+    if (r.headers.get("Content-Type")?.split(";")[0].toLowerCase() !== `image/${previewFormat}`) {
+      await drain(r);
+      return fail(502, "Image preview is unavailable");
+    }
+    h.set("Content-Disposition", `inline; filename="preview.${previewFormat === "jpeg" ? "jpg" : previewFormat}"`);
+    // Workers Cache otherwise accepts matching weak If-Range validators and
+    // slices transformed bytes. Previews are bounded; resume original files only.
+    h.set("Accept-Ranges", "none");
+    // The source timestamp cannot validate a changed image transformation.
+    h.delete("Last-Modified");
+    const sourceEtag = r.headers.get("ETag");
+    if (sourceEtag) {
+      // OSS image processing can reuse the ORIGINAL object's ETag. Give each
+      // representation its own validator so HEIC, JPEG and WebP cannot validate each other.
+      const etag = `W/"preview-${previewFormat}-v1-${previewWidth}-${sourceEtag.replace(/^W\//, "").replace(/"/g, "")}"`;
+      h.set("ETag", etag);
+    }
+  }
+  if (r.ok && (preview || (imagePath && !original))) {
+    const etag = h.get("ETag");
+    const validators = (req.headers.get("If-None-Match") || "").split(",").map(value => value.trim().replace(/^W\//, ""));
+    if (validators.includes("*") || (etag && validators.includes(etag.replace(/^W\//, "")))) {
+      await drain(r);
+      h.delete("Content-Length");
+      h.delete("Content-Range");
+      return new Response(null, { status: 304, headers: h });
+    }
+  }
 
+  if (method === "HEAD") await drain(r);
   const resp = new Response(method === "HEAD" ? null : r.body, { status: r.status, headers: h });
   return resp;
+}
+
+function matchesIfRange(value, headers) {
+  if (/^(?:W\/)?"/.test(value)) {
+    const etag = headers.get("ETag");
+    return !value.startsWith("W/") && etag && !etag.startsWith("W/") && value === etag;
+  }
+  const date = Date.parse(value);
+  const modified = Date.parse(headers.get("Last-Modified") || "");
+  return Number.isFinite(date) && Number.isFinite(modified) && modified <= date;
+}
+
+function setPreviewProcess(target, width, format) {
+  target.searchParams.set("x-oss-process",
+    `image/resize,m_lfit,w_${width},h_${width},limit_1/quality,q_80/format,${format === "jpeg" ? "jpg/interlace,1" : format}`);
+}
+
+function previewReadOptions(options) {
+  const headers = new Headers(options.headers);
+  headers.delete("If-None-Match");
+  headers.delete("If-Modified-Since");
+  // The public preview has a weak representation validator. Return the entire
+  // bounded preview; original files retain byte-range/resume support.
+  headers.delete("Range");
+  headers.delete("If-Range");
+  headers.delete("x-oss-range-behavior");
+  return { ...options, headers };
+}
+
+// Retry a transient read once, before exposing any bytes to the caller.
+// Clear the header timer immediately: slow/large downloads must keep streaming.
+async function fetchMediaHeaders(target, options) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), OSS_CONTROL_TIMEOUT_MS);
+    let response;
+    try {
+      response = await fetch(target, { ...options, signal: controller.signal });
+    } catch {
+      response = new Response(null, { status: 503 });
+    } finally {
+      clearTimeout(timer);
+    }
+    if (response.status < 500 || attempt === 1) return response;
+    await drain(response);
+  }
 }
 
 /* ═══════════════════════════════════════════════════════
@@ -3967,6 +4282,7 @@ function ok(data, extraHeaders = {}) {
       "Content-Type": "application/json;charset=utf-8",
       "Access-Control-Allow-Origin": "*",
       "X-Content-Type-Options": "nosniff",
+      "Cache-Control": "no-store",
       ...extraHeaders,
     },
   });
@@ -3990,6 +4306,7 @@ function fail(status, detail) {
     "Content-Type": "application/json;charset=utf-8",
     "Access-Control-Allow-Origin": "*",
     "X-Content-Type-Options": "nosniff",
+    "Cache-Control": "no-store",
   };
   // RFC 6750 §3：Bearer 保护的资源 401 必须给挑战头，并暴露给浏览器脚本。
   if (status === 401) {

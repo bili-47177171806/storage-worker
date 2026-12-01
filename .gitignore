@@ -8,6 +8,12 @@ node_modules/
 .dev.vars.*
 .mf/
 
+# Local credentials and provider configuration snapshots
+.env
+.env.*
+!.env.example
+*.private.*
+
 # Real deploy config (copy from wrangler.toml.example)
 wrangler.toml
 wrangler.toml.local

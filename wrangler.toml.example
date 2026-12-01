@@ -12,17 +12,25 @@ name = "storage"
 main = "worker.js"
 compatibility_date = "2026-02-10"
 
+# Keep whole-Worker caching disabled to preserve byte-range downloads.
+[cache]
+enabled = false
+cross_version_cache = false
+
 [vars]
 OSS_BUCKET = "your-bucket-name"
 OSS_ENDPOINT = "oss-cn-hangzhou.aliyuncs.com"
+# Optional, only AFTER enabling OSS transfer acceleration on the Bucket:
+# OSS_CONTROL_ENDPOINT = "oss-accelerate.aliyuncs.com"
 OSS_PREFIX = "AttachFiles"
 OSS_UPLOAD_HOST = ""
 PUBLIC_UPLOAD_HOST = "https://upload.example.com"
 # v2 uploads always store metadata on the OSS object (`x-oss-meta-sekai-*`).
 # Multipart initialization requires SEKAI Pass. Set to "0" only for isolated testing.
 MULTIPART_REQUIRE_AUTH = "1"
-# Per-object STS lets clients sign their own OSS multipart requests. Keep parent keys in Wrangler secrets.
-MULTIPART_STS_ENABLED = "1"
+# Batch-signed gateway URLs keep the Bucket out of client credentials.
+# Opting into STS discloses the Bucket to authenticated clients for local signing.
+MULTIPART_STS_ENABLED = "0"
 MULTIPART_RECOMMENDED_CONCURRENCY = "2"
 STS_ENDPOINT = "sts.cn-hangzhou.aliyuncs.com"
 STS_ROLE_ARN = "acs:ram::<account-id>:role/<oss-multipart-role>"
